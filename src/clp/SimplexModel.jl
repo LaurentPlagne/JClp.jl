@@ -663,14 +663,253 @@ function all_slack_basis!(m::ClpSimplexModel)::Nothing
     return nothing
 end
 
+@inline function _cb_demote_slack!(m::ClpSimplexModel, i::Int)::Nothing
+    ncols = m.ncols
+    @inbounds begin
+        lo = m.row_lower[i]
+        hi = m.row_upper[i]
+        seq = ncols + i
+        if lo == hi || (lo > -1.0e20 && hi < 1.0e20 && hi - lo <= m.primal_tol)
+            m.status[seq] = _sb_set_status(UInt8(0), CLP_STATUS_IS_FIXED)
+            m.row_activity[i] = lo
+        elseif lo > -1.0e20 && hi < 1.0e20
+            if abs(lo) <= abs(hi)
+                m.status[seq] = _sb_set_status(UInt8(0), CLP_STATUS_AT_LOWER)
+                m.row_activity[i] = lo
+            else
+                m.status[seq] = _sb_set_status(UInt8(0), CLP_STATUS_AT_UPPER)
+                m.row_activity[i] = hi
+            end
+        elseif lo > -1.0e20
+            m.status[seq] = _sb_set_status(UInt8(0), CLP_STATUS_AT_LOWER)
+            m.row_activity[i] = lo
+        elseif hi < 1.0e20
+            m.status[seq] = _sb_set_status(UInt8(0), CLP_STATUS_AT_UPPER)
+            m.row_activity[i] = hi
+        else
+            m.status[seq] = _sb_set_status(UInt8(0), CLP_STATUS_IS_FREE)
+            m.row_activity[i] = 0.0
+        end
+    end
+    return nothing
+end
+
 """
-    create_rim!(m::ClpSimplexModel)
+    crash_basis!(m::ClpSimplexModel; piv_tol::Float64=0.25, rel_tol::Float64=0.25) -> Int
+
+Build a well-conditioned permutable block-triangular starting basis from `all_slack_basis!(m)`
+by iteratively pivoting equality-row singletons and column singletons in O(nnz) time.
+Allocates 0 bytes when `m.has_row_copy` is `true` (call `scale_model!` and `build_row_copy!`
+first for zero-allocation execution). Returns the number of structural pivots inserted.
+"""
+function crash_basis!(
+    m::ClpSimplexModel;
+    piv_tol::Float64 = 0.25,
+    rel_tol::Float64 = 0.25,
+)::Int
+    all_slack_basis!(m)
+    nrows = m.nrows
+    ncols = m.ncols
+    (nrows == 0 || ncols == 0) && return 0
+    if !m.has_row_copy
+        build_row_copy!(m)
+    end
+
+    starts = m.mat_starts
+    indices = m.mat_indices
+    elems = _sm_active_elements(m)
+    rc_starts = m.rc_starts
+    rc_cols = m.rc_cols
+    rc_elems = m.rc_elements
+    row_deg = m.r0_idx
+    col_deg = m.c0_idx
+    row_q = m.r1_idx
+    col_q = m.c1_idx
+    row_max = m.r0_val
+    col_max = m.c0_val
+    ptol = m.primal_tol
+
+    # Eligible rows: equality rows (fixed slacks). Eligible cols: non-fixed structurals.
+    @inbounds for i in 1:nrows
+        row_max[i] = 0.0
+        lo = m.row_lower[i]
+        hi = m.row_upper[i]
+        is_eq = (lo > -1.0e20 && hi < 1.0e20 && (lo == hi || hi - lo <= ptol))
+        row_deg[i] = is_eq ? Int32(0) : Int32(-1)
+    end
+    @inbounds for j in 1:ncols
+        col_max[j] = 0.0
+        lo = m.col_lower[j]
+        hi = m.col_upper[j]
+        is_fixed = (lo > -1.0e20 && hi < 1.0e20 && hi - lo <= ptol)
+        col_deg[j] = is_fixed ? Int32(-1) : Int32(0)
+    end
+
+    @inbounds for j in 1:ncols
+        col_deg[j] == Int32(-1) && continue
+        cmax = 0.0
+        deg = Int32(0)
+        for k in Int(starts[j]):(Int(starts[j + 1]) - 1)
+            v = abs(elems[k])
+            v == 0.0 && continue
+            ir = Int(indices[k])
+            if v > cmax
+                cmax = v
+            end
+            if row_deg[ir] >= Int32(0)
+                if v > row_max[ir]
+                    row_max[ir] = v
+                end
+                row_deg[ir] += Int32(1)
+                deg += Int32(1)
+            end
+        end
+        col_max[j] = cmax
+        col_deg[j] = deg > Int32(0) ? deg : Int32(-1)
+    end
+
+    rq_head = 1
+    rq_tail = 0
+    cq_head = 1
+    cq_tail = 0
+    @inbounds for i in 1:nrows
+        if row_deg[i] == Int32(1)
+            rq_tail += 1
+            row_q[rq_tail] = Int32(i)
+        end
+    end
+    @inbounds for j in 1:ncols
+        if col_deg[j] == Int32(1)
+            cq_tail += 1
+            col_q[cq_tail] = Int32(j)
+        end
+    end
+
+    n_piv = 0
+    @inbounds while rq_head <= rq_tail || cq_head <= cq_tail
+        if rq_head <= rq_tail
+            i = Int(row_q[rq_head])
+            rq_head += 1
+            row_deg[i] == Int32(1) || continue
+            pj = 0
+            pval = 0.0
+            for k in Int(rc_starts[i]):(Int(rc_starts[i + 1]) - 1)
+                c = Int(rc_cols[k])
+                if col_deg[c] >= Int32(0)
+                    v = abs(rc_elems[k])
+                    if v > 0.0
+                        pj = c
+                        pval = v
+                        break
+                    end
+                end
+            end
+            if pj == 0
+                row_deg[i] = Int32(-1)
+                continue
+            end
+            if pval >= piv_tol && pval >= rel_tol * col_max[pj] && pval >= rel_tol * row_max[i]
+                m.pivot_var[i] = Int32(pj)
+                m.status[pj] = _sb_set_status(UInt8(0), CLP_STATUS_BASIC)
+                _cb_demote_slack!(m, i)
+                row_deg[i] = Int32(-1)
+                col_deg[pj] = Int32(-1)
+                n_piv += 1
+                for k in Int(starts[pj]):(Int(starts[pj + 1]) - 1)
+                    r = Int(indices[k])
+                    if row_deg[r] > Int32(0) && elems[k] != 0.0
+                        nd = row_deg[r] - Int32(1)
+                        row_deg[r] = nd
+                        if nd == Int32(1)
+                            rq_tail += 1
+                            row_q[rq_tail] = Int32(r)
+                        end
+                    end
+                end
+            else
+                row_deg[i] = Int32(-1)
+                if col_deg[pj] > Int32(0)
+                    nd = col_deg[pj] - Int32(1)
+                    col_deg[pj] = nd
+                    if nd == Int32(1)
+                        cq_tail += 1
+                        col_q[cq_tail] = Int32(pj)
+                    end
+                end
+            end
+        else
+            j = Int(col_q[cq_head])
+            cq_head += 1
+            col_deg[j] == Int32(1) || continue
+            pi = 0
+            pval = 0.0
+            for k in Int(starts[j]):(Int(starts[j + 1]) - 1)
+                r = Int(indices[k])
+                if row_deg[r] >= Int32(0)
+                    v = abs(elems[k])
+                    if v > 0.0
+                        pi = r
+                        pval = v
+                        break
+                    end
+                end
+            end
+            if pi == 0
+                col_deg[j] = Int32(-1)
+                continue
+            end
+            if pval >= piv_tol && pval >= rel_tol * col_max[j] && pval >= rel_tol * row_max[pi]
+                m.pivot_var[pi] = Int32(j)
+                m.status[j] = _sb_set_status(UInt8(0), CLP_STATUS_BASIC)
+                _cb_demote_slack!(m, pi)
+                row_deg[pi] = Int32(-1)
+                col_deg[j] = Int32(-1)
+                n_piv += 1
+                for k in Int(rc_starts[pi]):(Int(rc_starts[pi + 1]) - 1)
+                    c = Int(rc_cols[k])
+                    if col_deg[c] > Int32(0) && rc_elems[k] != 0.0
+                        nd = col_deg[c] - Int32(1)
+                        col_deg[c] = nd
+                        if nd == Int32(1)
+                            cq_tail += 1
+                            col_q[cq_tail] = Int32(c)
+                        end
+                    end
+                end
+            else
+                col_deg[j] = Int32(-1)
+                if row_deg[pi] > Int32(0)
+                    nd = row_deg[pi] - Int32(1)
+                    row_deg[pi] = nd
+                    if nd == Int32(1)
+                        rq_tail += 1
+                        row_q[rq_tail] = Int32(pi)
+                    end
+                end
+            end
+        end
+    end
+
+    @inbounds for i in 1:nrows
+        row_max[i] = 0.0
+    end
+    @inbounds for j in 1:ncols
+        col_max[j] = 0.0
+    end
+    m.basis_hash = UInt64(0)
+    m.drs_weights_stale = false
+    return n_piv
+end
+
+"""
+    create_rim!(m::ClpSimplexModel; init_nlc::Bool = true) -> Bool
 
 Build scaled working rim arrays (`lower`, `upper`, `cost`, `solution`, `pivot_var`,
-`nlc_*`) from the model's unscaled bounds, costs, and current basis `status`.
+and optionally `nlc_*`) from the model's unscaled bounds, costs, and current basis `status`.
 Preserves an existing warm-start basis if `status` already has `nrows` basic variables.
+Returns `true` if the existing `m.pivot_var[1:nrows]` ordering was preserved unchanged.
 """
-function create_rim!(m::ClpSimplexModel)::Nothing
+function create_rim!(m::ClpSimplexModel; init_nlc::Bool = true)::Bool
     nrows = m.nrows
     ncols = m.ncols
     ntotal = nrows + ncols
@@ -819,15 +1058,17 @@ function create_rim!(m::ClpSimplexModel)::Nothing
         end
     end
 
-    # Initialize NonLinearCost arrays
-    @inbounds for seq in 1:ntotal
-        m.nlc_status[seq] = UInt8((CLP_NLC_SAME << 4) | CLP_NLC_FEASIBLE)
-        m.nlc_bound[seq] = 0.0
-        m.nlc_cost2[seq] = m.cost[seq]
+    # Initialize NonLinearCost arrays (skipped by dual!, which never reads nlc_*)
+    if init_nlc
+        @inbounds for seq in 1:ntotal
+            m.nlc_status[seq] = UInt8((CLP_NLC_SAME << 4) | CLP_NLC_FEASIBLE)
+            m.nlc_bound[seq] = 0.0
+            m.nlc_cost2[seq] = m.cost[seq]
+        end
+        m.nlc_num_infeas = 0
+        m.nlc_sum_infeas = 0.0
+        m.nlc_change_cost = 0.0
     end
-    m.nlc_num_infeas = 0
-    m.nlc_sum_infeas = 0.0
-    m.nlc_change_cost = 0.0
 
     # Ensure row copy exists for fast transposeTimes
     if !m.has_row_copy
@@ -835,7 +1076,7 @@ function create_rim!(m::ClpSimplexModel)::Nothing
     end
 
     m.rim_active = true
-    return nothing
+    return preserve_pivot_var
 end
 
 """
@@ -906,13 +1147,14 @@ function delete_rim!(m::ClpSimplexModel)::Nothing
 end
 
 """
-    internal_factorize!(m::ClpSimplexModel) -> Int
+    internal_factorize!(m::ClpSimplexModel; mat_hash::UInt64 = UInt64(0)) -> Int
 
 Factorize the current basis stored in `m.status` / `m.pivot_var` using `ClpFactorization`.
 Automatically repairs singular bases by replacing singular basic variables with slacks.
+When `mat_hash != 0`, reuses it for `m.fact_hash` instead of rehashing the matrix.
 Returns `0` on success, `< 0` on unrecoverable failure.
 """
-function internal_factorize!(m::ClpSimplexModel)::Int
+function internal_factorize!(m::ClpSimplexModel; mat_hash::UInt64 = UInt64(0))::Int
     nrows = m.nrows
     ncols = m.ncols
     ntotal = nrows + ncols
@@ -944,7 +1186,7 @@ function internal_factorize!(m::ClpSimplexModel)::Int
         )
         status = m.cf.lu.status
         if status == 0
-            m.fact_hash = _sm_matrix_hash(m)
+            m.fact_hash = (mat_hash == UInt64(0)) ? _sm_matrix_hash(m) : mat_hash
             m.basis_hash = _sm_basis_hash(m)
             return 0
         elseif status == -1
@@ -1043,7 +1285,6 @@ function compute_primals!(m::ClpSimplexModel)::Float64
     end
 
     # Clear r1_val
-    _dl_clear_unpacked!(m.r1_val, m.r1_idx, nnz)
     @inbounds for i in 1:nrows
         m.r1_val[i] = 0.0
     end
@@ -1131,7 +1372,7 @@ function guts_of_solution!(
     end
     if check_infeas
         ntotal = m.nrows + m.ncols
-        obj_v, sum_p, _, num_p, sum_d, _, num_d, _, _, _, _ = clp_check_both_solutions(
+        obj_v, sum_p, _, num_p, sum_d, _, num_d, _, _, mso, _ = clp_check_both_solutions(
             m.solution, m.cost, m.lower, m.upper, m.dj, m.status,
             ntotal, m.primal_tol, m.dual_tol,
             m.largest_primal_err, m.largest_dual_err,
@@ -1143,6 +1384,7 @@ function guts_of_solution!(
         m.num_primal_infeas = num_p
         m.sum_dual_infeas = sum_d
         m.num_dual_infeas = num_d
+        m.more_special_options = mso
     end
     return nothing
 end

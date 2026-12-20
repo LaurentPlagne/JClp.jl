@@ -451,6 +451,9 @@ function clp_check_both_solutions(
             st = status[seq]
             st_code = _sb_get_status(st)
             if st_code != CLP_STATUS_BASIC && !_sb_flagged(st)
+                if st_code == CLP_STATUS_IS_FREE || st_code == CLP_STATUS_SUPER_BASIC
+                    mso &= ~8
+                end
                 dj_val = dj[seq]
                 if dist_dn < primal_tol
                     if dist_up > primal_tol && dj_val < -dual_tol

@@ -150,8 +150,8 @@ function clp_drs_pivot_row!(
     rand_u::Float64,
 )::Tuple{Int,Int,Bool}
     err = min(1.0e-2, largest_primal_err)
-    tol = min(1000.0, primal_tol + err)
-    tol *= tol
+    lin_tol = min(1000.0, primal_tol + err)
+    tol = lin_tol * lin_tol
     tol_changed = false
 
     @inbounds if last_pivot_row >= 1 && last_pivot_row <= nrows
@@ -159,7 +159,7 @@ function clp_drs_pivot_row!(
         val = solution[ipiv]
         lo = lower[ipiv]
         hi = upper[ipiv]
-        if val > hi + tol
+        if val > hi + lin_tol
             d = val - hi
             d2 = d * d
             if infeas[last_pivot_row] != 0.0
@@ -169,7 +169,7 @@ function clp_drs_pivot_row!(
                 infeas_idx[nnz] = Int32(last_pivot_row)
                 infeas[last_pivot_row] = d2
             end
-        elseif val < lo - tol
+        elseif val < lo - lin_tol
             d = val - lo
             d2 = d * d
             if infeas[last_pivot_row] != 0.0
@@ -215,6 +215,7 @@ function clp_drs_pivot_row!(
     start0 = trunc(Int, Float64(nnz) * rand_u) + 1 # 1-based
     largest = 0.0
     chosen = 0
+    cand_tol = tol_changed ? sqrt(tol) : lin_tol
 
     @inbounds for pass in 1:2
         s_idx = pass == 1 ? start0 : 1
@@ -235,7 +236,7 @@ function clp_drs_pivot_row!(
                     iseq = Int(pivot_var[irow])
                     if (status[iseq] & CLP_STATUS_FLAGGED_BIT) == UInt8(0)
                         sol = solution[iseq]
-                        if sol > upper[iseq] + tol || sol < lower[iseq] - tol
+                        if sol > upper[iseq] + cand_tol || sol < lower[iseq] - cand_tol
                             chosen = irow
                             largest = val / w
                         end

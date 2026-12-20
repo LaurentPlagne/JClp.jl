@@ -263,4 +263,83 @@ using JClp
         JClp.preprocess!(lu_s, 2)
         @test JClp.factor!(lu_s) == -1
     end
+
+    @testset "Blocked dense lu_lapack_dgetrf! / dgetrs! (sizes, accuracy, 0-alloc, singular)" begin
+        function check_lu_factor(A::Matrix{Float64}, a::Vector{Float64}, ipiv::Vector{Int32})
+            n = size(A, 1)
+            LUmat = reshape(copy(a), n, n)
+            L = Matrix(LowerTriangular(LUmat))
+            for i in 1:n
+                L[i, i] = 1.0
+            end
+            U = Matrix(UpperTriangular(LUmat))
+            PA = copy(A)
+            for i in 1:n
+                p = Int(ipiv[i])
+                if p != i
+                    for k in 1:n
+                        PA[i, k], PA[p, k] = PA[p, k], PA[i, k]
+                    end
+                end
+            end
+            scale = max(1.0, opnorm(A, Inf))
+            return opnorm(PA - L * U, Inf) / scale
+        end
+
+        for n in (1, 7, 32, 41, 64, 127, 260)
+            # Deterministic well-conditioned dense matrix requiring non-trivial pivoting
+            A = [((i * 17 + j * 31) % 29 - 14.0) / 14.0 for i in 1:n, j in 1:n]
+            for i in 1:n
+                perm_r = ((i - 1) * 3 + 1) % n + 1
+                A[perm_r, i] += 3.0 + 0.01 * i
+            end
+            a = vec(copy(A))
+            ipiv = Vector{Int32}(undef, n)
+            @test JClp.lu_lapack_dgetrf!(a, n, ipiv) == 0
+            @test check_lu_factor(A, a, ipiv) <= 1e-13
+
+            b = [sin(0.3 * i) + 0.1 * cos(1.7 * i) for i in 1:n]
+            # Test non-unit offset as well (mirrors SparseLU trailing dense solve)
+            off = 5
+            rhsN = zeros(Float64, n + off + 3)
+            rhsT = zeros(Float64, n + off + 3)
+            rhsN[off:(off + n - 1)] .= b
+            rhsT[off:(off + n - 1)] .= b
+            JClp.lu_lapack_dgetrs!(UInt8('N'), a, n, ipiv, rhsN, off)
+            JClp.lu_lapack_dgetrs!(UInt8('T'), a, n, ipiv, rhsT, off)
+            xN = rhsN[off:(off + n - 1)]
+            xT = rhsT[off:(off + n - 1)]
+            nrmA = opnorm(A, Inf)
+            nrmAT = opnorm(A', Inf)
+            @test norm(A * xN - b, Inf) / (nrmA * max(1.0, norm(xN, Inf))) <= 1e-13
+            @test norm(A' * xT - b, Inf) / (nrmAT * max(1.0, norm(xT, Inf))) <= 1e-13
+
+            # Verify zero heap allocations on factor and both solves
+            copyto!(a, vec(A))
+            @test (@allocated JClp.lu_lapack_dgetrf!(a, n, ipiv)) == 0
+            rhsN[off:(off + n - 1)] .= b
+            @test (@allocated JClp.lu_lapack_dgetrs!(UInt8('N'), a, n, ipiv, rhsN, off)) == 0
+            rhsT[off:(off + n - 1)] .= b
+            @test (@allocated JClp.lu_lapack_dgetrs!(UInt8('T'), a, n, ipiv, rhsT, off)) == 0
+        end
+
+        # Singular pivot positions across small (unblocked) and blocked paths
+        for (n, sing_col) in ((2, 2), (41, 1), (41, 5), (41, 32), (70, 33), (70, 45), (100, 100))
+            A = zeros(Float64, n, n)
+            for i in 1:n
+                A[i, i] = 2.0 + 0.05 * i
+                if i < n
+                    A[i + 1, i] = 0.25
+                    A[i, i + 1] = -0.15
+                end
+            end
+            # Force exact zero column (hence exact zero pivot at sing_col; zero out row coupling from prior cols)
+            A[:, sing_col] .= 0.0
+            A[sing_col, :] .= 0.0
+            a = vec(copy(A))
+            ipiv = Vector{Int32}(undef, n)
+            @test JClp.lu_lapack_dgetrf!(a, n, ipiv) == sing_col
+            @test check_lu_factor(A, a, ipiv) <= 1e-13
+        end
+    end
 end

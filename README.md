@@ -12,11 +12,12 @@
 - **Allocation-free simplex core**: zero dynamic dispatch and zero per-iteration heap allocations in the simplex loop (`0.0 ms` GC across Netlib benchmarks).
 - **Full LP pipeline**:
   - Fixed- and free-format `.mps` reader (`MpsReader.jl`)
-  - LP Presolve & exact primal/dual Postsolve (`Presolve.jl`: fixed/empty columns, row/column singletons, forcing/redundant rows, primal bound tightening, zero-cost slack singletons, doubletons, length-2 implied-free substitutions)
-  - Dual Simplex with Steepest-Edge row pricing (`DualLoop.jl`, `DualRowPivot.jl`, `SimplexDual.jl`)
+  - Flat-pool LP Presolve & exact primal/dual Postsolve (`Presolve.jl`: fixed/empty columns, row/column singletons, forcing/redundant rows, parallel/duplicate rows, sign-definite dual fixing, primal bound tightening with 1-for-1 dual postsolve & warm-start KKT polish, zero-cost slack singletons, doubletons, length-2/3 implied-free substitutions)
+  - Dual Simplex with fused `SpMV-T` ratio test, Steepest-Edge row pricing, and zero-allocation triangular `crash_basis!` (`DualLoop.jl`, `DualRowPivot.jl`, `SimplexDual.jl`, `SimplexModel.jl`)
   - Primal Simplex with Steepest-Edge / Devex column pricing and piecewise-linear Phase-I cost (`PrimalLoop.jl`, `PrimalColumnPivot.jl`, `NonLinearCost.jl`, `SimplexPrimal.jl`)
-  - Markowitz Sparse LU factorization with Forrest-Tomlin updates (`src/coinutils/SparseLU/`)
-- **Verified parity**: full unit test suite and 114 / 114 Sample + Netlib LP benchmark parity against C++ Clp (all 91 Netlib models solved in ~9.9 s with dual KKT residual `‖rc - (c - A'y)‖_∞ ≤ 5.5e-7`).
+  - Markowitz Sparse LU factorization with Forrest-Tomlin updates, adaptive-bailout hypersparse Gilbert-Peierls FTRAN/BTRAN, and cache-blocked `8×4` pure-Julia dense LU (`src/coinutils/SparseLU/`)
+  - Zero-dependency `MathOptInterface` extension (`ext/JClpMOIExt.jl`) with in-place bound, RHS, coefficient, and objective updates routed directly into `reoptimize!` + `BasisCache`
+- **Verified parity**: 9,167 unit & KKT fuzz tests and full Sample + Netlib LP benchmark parity against C++ Clp (all 116 Sample + Netlib models solved in **8.35 s vs 13.85 s** for C++ Clp `-O3 -DNDEBUG` — **1.66× faster** with presolve, **1.73× faster** in standalone `dual!`, and **111 / 111** optimal models passing full KKT check at `1e-6`).
 
 ## Installation
 
@@ -68,7 +69,7 @@ status = JClp.reoptimize!(m; warm_start=(status == JClp.CLP_STATUS_OPTIMAL), opt
 | --- | --- | --- |
 | `cold_presolve` | `false` | Uses `initial_solve!` for cold starts, including restarts after a failed solve. |
 | `defer_warm_perturbation` | `false` | Starts a warm dual solve on the original costs in automatic mode. The existing stall and degeneracy triggers can still perturb later. |
-| `basis_cache` | `nothing` | Remembers four optimal bases. For bound changes it scores their saved primal activities against the new bounds and refactorizes if it selects an older basis. |
+| `basis_cache` | `nothing` | Remembers four optimal bases across bound, RHS, and objective changes. Scores their saved primal activities against the new bounds and refactorizes if it selects an older basis (`0` bytes allocated on hit and miss). |
 
 For an A/B run, replay the same updates and scenario resets with all options at
 their defaults, then enable one at a time. Record total solve time, the iterations
@@ -78,32 +79,37 @@ their outputs as well.
 
 ## Representative Benchmarks (vs C++ Clp)
 
-Measured on Apple Silicon (Julia 1.13.2, `initial_solve!` with presolve enabled, warmed up, `0.0 ms` GC):
+Measured head-to-head on Apple Silicon (Julia 1.13.2 vs C++ COIN-OR Clp `-O3 -DNDEBUG`, `initial_solve!` with presolve enabled, warmed up, `0.0 ms` GC, `111/111` optimal models passing `1e-6` KKT):
 
 | Instance | Size (`m × n`) | `JClp.jl` (ms) | C++ Clp (ms) | Ratio (`JClp / Clp`) | `JClp` Iters |
 |---|---:|---:|---:|---:|---:|
-| `e226` | 223 × 282 | **3.3** | 7.4 | **0.44×** | 342 |
-| `stocfor2` | 2,157 × 2,031 | 19.3 | **12.3** | 1.57× | 1,597 |
-| `25fv47` | 821 × 1,571 | **68.0** | 108.8 | **0.63×** | 2,441 |
-| `greenbea` | 2,392 × 5,405 | **86.7** | 168.2 | **0.52×** | 3,393 |
-| `maros-r7` | 3,136 × 9,408 | **446.7** | 1,420.5 | **0.31×** | 2,492 |
-| `pilot87` | 2,030 × 4,883 | **2,364.7** | 3,238.7 | **0.73×** | 9,962 |
-| `dfl001` | 6,071 × 12,230 | **3,847.4** | 4,154.4 | **0.93×** | 21,847 |
+| `czprob` | 929 × 3,523 | **4.7** | 6.6 | **0.72×** | 379 |
+| `stocfor2` | 2,157 × 2,031 | **10.3** | 12.4 | **0.83×** | 619 |
+| `perold` | 625 × 1,376 | **34.6** | 96.1 | **0.36×** | 1,062 |
+| `25fv47` | 821 × 1,571 | **65.6** | 107.3 | **0.61×** | 1,928 |
+| `degen3` | 1,503 × 1,818 | **70.7** | 99.4 | **0.71×** | 1,513 |
+| `d2q06c` | 2,171 × 5,167 | **399.6** | 576.5 | **0.69×** | 4,777 |
+| `fit2p` | 3,000 × 13,525 | **594.8** | 1,191.4 | **0.50×** | 5,994 |
+| `maros-r7` | 3,136 × 9,408 | **291.7** | 1,475.0 | **0.20×** | 2,423 |
+| `pilot87` | 2,030 × 4,883 | **2,029.6** | 3,408.1 | **0.60×** | 8,342 |
+| `dfl001` | 6,071 × 12,230 | **3,417.0** | 4,346.5 | **0.79×** | 19,884 |
+| **Suite (116 models, `initial_solve!`)** | — | **8,349.1** | 13,853.4 | **0.60× (1.66× faster)** | **88,793** |
+| **Suite (116 models, `dual!` no presolve)** | — | **11,930.0** | 20,643.6 | **0.58× (1.73× faster)** | **104,038** |
 
 ## Architecture
 
 ```text
 src/
 ├── JClp.jl                        # Module entry point
-├── coinutils/SparseLU/            # Markowitz Sparse LU, FTRAN/BTRAN, Forrest-Tomlin updates
+├── coinutils/SparseLU/            # Markowitz Sparse LU, adaptive hypersparse FTRAN/BTRAN, blocked dense LU
 │   ├── SparseLU.jl
 │   ├── types.jl
 │   ├── factor.jl
 │   ├── ftran.jl
 │   ├── btran.jl
 │   └── update.jl
-└── clp/                           # Pure-Julia Simplex & Presolve engine
-    ├── PackedMatrix.jl            # CSC/CSR sparse matrix & transpose-times kernels
+└── clp/                           # Pure-Julia Simplex, Presolve & Reoptimization engine
+    ├── PackedMatrix.jl            # CSC/CSR sparse matrix & fused transpose-times kernels
     ├── Factorization.jl           # Basis factorization wrapper
     ├── DualRowPivot.jl            # Dual steepest-edge pricing
     ├── PrimalColumnPivot.jl       # Primal steepest-edge / Devex pricing
@@ -115,9 +121,12 @@ src/
     ├── DualLoop.jl                # Dual simplex inner loop
     ├── PrimalLoop.jl              # Primal simplex inner loop
     ├── MpsReader.jl               # Fixed/free-format MPS parser
-    ├── SimplexModel.jl            # Model container, scaling, rim setup
+    ├── SimplexModel.jl            # Model container, scaling, rim setup, crash_basis!
     ├── SimplexSolve.jl            # Top-level dual! / primal! drivers
-    └── Presolve.jl                # LP presolve, postsolve & initial_solve!
+    ├── Presolve.jl                # Flat-pool LP presolve, postsolve & initial_solve!
+    └── Reoptimization.jl          # 0-alloc BasisCache & warm-start reoptimize!
+ext/
+└── JClpMOIExt.jl                  # Zero-dep MathOptInterface wrapper with in-place warm-start updates
 ```
 
 ## Running Tests

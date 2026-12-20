@@ -226,12 +226,18 @@ function ftran_l_sparsish!(
     return nnz
 end
 
-# --- FTRAN L: Hypersparse DFS ---
+# --- Hypersparse DFS adaptive bailout limits ---
+@inline _sparse_bailout_nodes(lu::SparseLU)::Int = min(div(lu.nrows, 16), 64)
+@inline _sparse_bailout_steps(lu::SparseLU)::Int = min(div(lu.nrows, 4), 192)
+
+# --- FTRAN L: Hypersparse DFS (Gilbert-Peierls two-phase with early bailout) ---
 function ftran_l_sparse!(
     lu::SparseLU,
     region::AbstractVector{Float64},
     region_idx::AbstractVector{Int32},
     nnz_in::Int,
+    bailout_nodes::Int = typemax(Int),
+    bailout_steps::Int = typemax(Int),
 )::Int
     tol = lu.zero_tol
     start_col = lu.start_col_l
@@ -244,27 +250,54 @@ function ftran_l_sparse!(
     next = lu.sparse_aux
     mark = lu.sparse_mark
 
-    nnz = 0
+    has_low = false
     n_list = 0
+    steps = bailout_steps
     @inbounds for k in 1:nnz_in
         kpiv32 = region_idx[k]
         kpiv = Int(kpiv32)
         if kpiv >= base
             if mark[kpiv] == UInt8(0)
-                stack[1] = kpiv32
-                j = Int(start_col[kpiv + 1]) - 1
                 n_stack = 1
+                if n_list + n_stack > bailout_nodes
+                    for i in 1:n_list
+                        mark[Int(list[i])] = UInt8(0)
+                    end
+                    return -1
+                end
+                stack[1] = kpiv32
+                mark[kpiv] = UInt8(1)
+                j = Int(start_col[kpiv + 1]) - 1
                 while n_stack >= 1
+                    steps -= 1
+                    if steps <= 0
+                        for i in 1:n_list
+                            mark[Int(list[i])] = UInt8(0)
+                        end
+                        for i in 1:n_stack
+                            mark[Int(stack[i])] = UInt8(0)
+                        end
+                        return -1
+                    end
                     if j >= Int(start_col[kpiv])
                         jpiv32 = idx_row[j]
                         jpiv = Int(jpiv32)
                         j -= 1
                         next[n_stack] = j % Int32
                         if mark[jpiv] == UInt8(0)
+                            n_stack += 1
+                            if n_list + n_stack > bailout_nodes
+                                for i in 1:n_list
+                                    mark[Int(list[i])] = UInt8(0)
+                                end
+                                for i in 1:(n_stack - 1)
+                                    mark[Int(stack[i])] = UInt8(0)
+                                end
+                                return -1
+                            end
                             kpiv32 = jpiv32
                             kpiv = jpiv
                             j = Int(start_col[kpiv + 1]) - 1
-                            n_stack += 1
                             stack[n_stack] = kpiv32
                             mark[kpiv] = UInt8(1)
                             next[n_stack] = j % Int32
@@ -272,7 +305,6 @@ function ftran_l_sparse!(
                     else
                         n_list += 1
                         list[n_list] = kpiv % Int32
-                        mark[kpiv] = UInt8(1)
                         n_stack -= 1
                         if n_stack >= 1
                             kpiv = Int(stack[n_stack])
@@ -282,8 +314,18 @@ function ftran_l_sparse!(
                 end
             end
         else
-            nnz += 1
-            region_idx[nnz] = kpiv32
+            has_low = true
+        end
+    end
+
+    nnz = 0
+    if has_low
+        @inbounds for k in 1:nnz_in
+            kpiv32 = region_idx[k]
+            if Int(kpiv32) < base
+                nnz += 1
+                region_idx[nnz] = kpiv32
+            end
         end
     end
 
@@ -318,7 +360,7 @@ function ftran_l!(
     nnz = nnz_in
     if lu.nl > 0
         go_sparse = 0
-        if lu.sparse_threshold > 0
+        if lu.sparse_threshold > 0 && nnz <= 8
             if lu.ftran_avg_after_l != 0.0
                 est = Float64(nnz) * lu.ftran_avg_after_l
                 if est < Float64(lu.sparse_threshold) && Float64(lu.nl << 2) > est
@@ -330,12 +372,13 @@ function ftran_l!(
                 go_sparse = 2
             end
         end
-        if go_sparse == 0
-            nnz = ftran_l_densish!(lu, region, region_idx, nnz)
+        if go_sparse == 2
+            res = ftran_l_sparse!(lu, region, region_idx, nnz, min(div(lu.nrows, 16), 48), min(div(lu.nrows, 4), 128))
+            nnz = res >= 0 ? res : ftran_l_densish!(lu, region, region_idx, nnz)
         elseif go_sparse == 1
             nnz = ftran_l_sparsish!(lu, region, region_idx, nnz)
         else
-            nnz = ftran_l_sparse!(lu, region, region_idx, nnz)
+            nnz = ftran_l_densish!(lu, region, region_idx, nnz)
         end
     end
 
@@ -800,13 +843,15 @@ function ftran_u_densish!(
     return nnz
 end
 
-# --- FTRAN U: Hypersparse DFS ---
+# --- FTRAN U: Hypersparse DFS (Gilbert-Peierls two-phase with early bailout) ---
 function ftran_u_sparse!(
     lu::SparseLU,
     region::AbstractVector{Float64},
     region_idx::AbstractVector{Int32},
     index_in::AbstractVector{Int32},
     nnz_in::Int,
+    bailout_nodes::Int = typemax(Int),
+    bailout_steps::Int = typemax(Int),
 )::Int
     tol = lu.zero_tol
     start_col = lu.start_col_u
@@ -824,50 +869,88 @@ function ftran_u_sparse!(
 
     put_pos = mre
     n_list = 0
+    steps = bailout_steps
     @inbounds for i in 1:nnz_in
         kpiv32 = index_in[i]
         kpiv = Int(kpiv32)
-        stack[1] = kpiv32
-        next[1] = (Int(start_col[kpiv]) + Int(len_col[kpiv]) - 1) % Int32
-        n_stack = 1
-        while n_stack > 0
-            kpiv = Int(stack[n_stack])
-            n_stack -= 1
-            if mark[kpiv] != UInt8(1)
-                j = Int(next[n_stack + 1])
-                if j >= Int(start_col[kpiv])
-                    next_kpiv32 = idx_row[j]
-                    next_kpiv = Int(next_kpiv32)
-                    j -= 1
-                    n_stack += 1
-                    next[n_stack] = j % Int32
-                    if mark[next_kpiv] == UInt8(0)
-                        nin = Int(len_col[next_kpiv])
-                        if nin != 0
-                            j2 = Int(start_col[next_kpiv]) + nin - 1
-                            n_stack += 1
-                            stack[n_stack] = next_kpiv32
-                            mark[next_kpiv] = UInt8(2)
-                            next[n_stack] = j2 % Int32
-                        else
-                            mark[next_kpiv] = UInt8(1)
-                            if next_kpiv > n_slacks
-                                n_list += 1
-                                list[n_list] = next_kpiv32
+        if mark[kpiv] == UInt8(0)
+            n_stack = 1
+            if n_list + (mre - put_pos) + n_stack > bailout_nodes
+                for ii in 1:n_list
+                    mark[Int(list[ii])] = UInt8(0)
+                end
+                for p in (put_pos + 1):mre
+                    mark[Int(stack[p])] = UInt8(0)
+                end
+                return -1
+            end
+            stack[1] = kpiv32
+            mark[kpiv] = UInt8(2)
+            next[1] = (Int(start_col[kpiv]) + Int(len_col[kpiv]) - 1) % Int32
+            while n_stack > 0
+                steps -= 1
+                if steps <= 0
+                    for ii in 1:n_list
+                        mark[Int(list[ii])] = UInt8(0)
+                    end
+                    for ii in 1:n_stack
+                        mark[Int(stack[ii])] = UInt8(0)
+                    end
+                    for p in (put_pos + 1):mre
+                        mark[Int(stack[p])] = UInt8(0)
+                    end
+                    return -1
+                end
+                kpiv = Int(stack[n_stack])
+                n_stack -= 1
+                if mark[kpiv] != UInt8(1)
+                    j = Int(next[n_stack + 1])
+                    if j >= Int(start_col[kpiv])
+                        next_kpiv32 = idx_row[j]
+                        next_kpiv = Int(next_kpiv32)
+                        j -= 1
+                        n_stack += 1
+                        next[n_stack] = j % Int32
+                        if mark[next_kpiv] == UInt8(0)
+                            if n_list + (mre - put_pos) + n_stack >= bailout_nodes
+                                for ii in 1:n_list
+                                    mark[Int(list[ii])] = UInt8(0)
+                                end
+                                for ii in 1:n_stack
+                                    mark[Int(stack[ii])] = UInt8(0)
+                                end
+                                for p in (put_pos + 1):mre
+                                    mark[Int(stack[p])] = UInt8(0)
+                                end
+                                return -1
+                            end
+                            nin = Int(len_col[next_kpiv])
+                            if nin != 0
+                                j2 = Int(start_col[next_kpiv]) + nin - 1
+                                n_stack += 1
+                                stack[n_stack] = next_kpiv32
+                                mark[next_kpiv] = UInt8(2)
+                                next[n_stack] = j2 % Int32
                             else
-                                stack[put_pos] = next_kpiv32
-                                put_pos -= 1
+                                mark[next_kpiv] = UInt8(1)
+                                if next_kpiv > n_slacks
+                                    n_list += 1
+                                    list[n_list] = next_kpiv32
+                                else
+                                    stack[put_pos] = next_kpiv32
+                                    put_pos -= 1
+                                end
                             end
                         end
-                    end
-                else
-                    mark[kpiv] = UInt8(1)
-                    if kpiv > n_slacks
-                        n_list += 1
-                        list[n_list] = kpiv % Int32
                     else
-                        stack[put_pos] = kpiv % Int32
-                        put_pos -= 1
+                        mark[kpiv] = UInt8(1)
+                        if kpiv > n_slacks
+                            n_list += 1
+                            list[n_list] = kpiv % Int32
+                        else
+                            stack[put_pos] = kpiv % Int32
+                            put_pos -= 1
+                        end
                     end
                 end
             end
@@ -1068,7 +1151,7 @@ function ftran_u!(
     nnz_in::Int,
 )::Int
     go_sparse = 0
-    if lu.sparse_threshold > 0
+    if lu.sparse_threshold > 0 && nnz_in <= 8
         if lu.ftran_avg_after_r != 0.0
             est = Float64(nnz_in) * lu.ftran_avg_after_u
             if est < Float64(lu.sparse_threshold)
@@ -1080,12 +1163,13 @@ function ftran_u!(
             go_sparse = nnz_in < lu.sparse_threshold ? 2 : 0
         end
     end
-    nnz = if go_sparse == 0
-        ftran_u_densish!(lu, region, region_idx)
+    nnz = if go_sparse == 2
+        res = ftran_u_sparse!(lu, region, region_idx, index_in, nnz_in, _sparse_bailout_nodes(lu), _sparse_bailout_steps(lu))
+        res >= 0 ? res : ftran_u_densish!(lu, region, region_idx)
     elseif go_sparse == 1
         ftran_u_sparsish!(lu, region, region_idx, index_in, nnz_in)
     else
-        ftran_u_sparse!(lu, region, region_idx, index_in, nnz_in)
+        ftran_u_densish!(lu, region, region_idx)
     end
     if lu.collect_statistics
         lu.ftran_count_after_u += Float64(nnz)
@@ -1473,7 +1557,7 @@ function ftran_two_ft!(
         end
     end
 
-    if go_sparse == 0 && lu.nrows < 1000
+    if go_sparse == 0 && lu.slack_value == -1.0
         nnz_ft, nnz_upd = ftran_two_u_densish!(lu, ft_el, ft_idx, upd_el, upd_idx)
         if lu.collect_statistics
             lu.ftran_count_after_u += Float64(nnz_ft + nnz_upd)

@@ -179,7 +179,14 @@ function _sm_drs_init_weights!(m::ClpSimplexModel, exact::Bool)::Nothing
             m.drs_weights[irow] = max(w, CLP_DEVEX_TRY_NORM)
         end
     else
-        fill!(m.drs_weights, 1.0)
+        if m.cf.lu.npivots == 0 && m.cf.lu.status == 0 && nrows > 0
+            clp_fact_get_weights!(m.cf, m.pivot_temp)
+            @inbounds for irow in 1:nrows
+                m.drs_weights[irow] = max(Float64(m.pivot_temp[irow]), CLP_DEVEX_TRY_NORM)
+            end
+        else
+            fill!(m.drs_weights, 1.0)
+        end
     end
     return nothing
 end
@@ -280,12 +287,14 @@ function _sm_dual_perturb!(m::ClpSimplexModel, pert_mode::Int)::Nothing
     @inbounds for seq in 1:ntotal
         st = _sb_get_status(m.status[seq])
         if st == CLP_STATUS_AT_LOWER
-            pert_seq = clamp(c_floor + 1.0e-5 * abs(m.cost[seq]), 1.0e-7, 1.0e-4)
+            abs_c = abs(m.cost[seq])
+            pert_seq = clamp(c_floor + 1.0e-5 * abs_c, 1.0e-7, max(1.0e-4, 1.0e-6 * abs_c))
             state = state * UInt64(6364136223846793005) + UInt64(1442695040888963407)
             u = Float64(state >>> 11) * 0x1.0p-53
             m.cost[seq] += pert_seq * (0.25 + u)
         elseif st == CLP_STATUS_AT_UPPER
-            pert_seq = clamp(c_floor + 1.0e-5 * abs(m.cost[seq]), 1.0e-7, 1.0e-4)
+            abs_c = abs(m.cost[seq])
+            pert_seq = clamp(c_floor + 1.0e-5 * abs_c, 1.0e-7, max(1.0e-4, 1.0e-6 * abs_c))
             state = state * UInt64(6364136223846793005) + UInt64(1442695040888963407)
             u = Float64(state >>> 11) * 0x1.0p-53
             m.cost[seq] -= pert_seq * (0.25 + u)
@@ -353,9 +362,11 @@ end
 """
     dual!(m::ClpSimplexModel; max_iterations=m.max_iterations, warm_start=false,
           scaling=m.scaling_flag, exact_weights=false, perturbation=m.perturbation,
-          defer_warm_perturbation=false) -> Int
+          defer_warm_perturbation=false, crash=true) -> Int
 
 Solve `m` using the standalone pure-Julia Dual Simplex method (`clp_dual_while_iterating!`).
+On a cold start, `crash=true` initializes via `crash_basis!(m)` (equality-row triangular
+singleton crash); pass `crash=false` to force `all_slack_basis!(m)`.
 On a warm start, `defer_warm_perturbation=true` postpones automatic perturbation
 until the solver detects stagnation. Explicit eager mode (102) still applies immediately.
 Returns `m.problem_status`: `0` (optimal), `1` (primal infeasible), `2` (dual infeasible /
@@ -369,6 +380,8 @@ function dual!(
     exact_weights::Bool = false,
     perturbation::Int = m.perturbation,
     defer_warm_perturbation::Bool = false,
+    crash::Bool = true,
+    mat_hash::UInt64 = UInt64(0),
 )::Int
     nrows = m.nrows
     ncols = m.ncols
@@ -449,7 +462,12 @@ function dual!(
     if !warm_start
         scale_model!(m; mode = scaling)
         m.has_row_copy = false
-        all_slack_basis!(m)
+        if crash
+            build_row_copy!(m)
+            crash_basis!(m)
+        else
+            all_slack_basis!(m)
+        end
     elseif !m.has_row_copy
         build_row_copy!(m)
     end
@@ -496,13 +514,14 @@ function dual!(
         fill!(saved_weights_idx, Int32(0))
         fill!(saved_back, Int32(0))
     end
+    cur_mat_hash = (!warm_start || mat_hash == UInt64(0)) ? _sm_matrix_hash(m) : mat_hash
     can_reuse_cf = warm_start && m.cf.lu.nrows == nrows && m.cf.lu.ncols == nrows &&
                    m.cf.lu.status == 0 && m.cf.lu.npivots < 35 &&
                    !clp_fact_time_to_refactorize!(m.cf) &&
                    m.fact_hash != UInt64(0) && m.basis_hash != UInt64(0) &&
-                   m.fact_hash == _sm_matrix_hash(m) && m.basis_hash == _sm_basis_hash(m)
-    create_rim!(m)
-    if can_reuse_cf && _sm_basis_hash(m) != m.basis_hash
+                   m.fact_hash == cur_mat_hash && m.basis_hash == _sm_basis_hash(m)
+    preserved_basis = create_rim!(m; init_nlc = false)
+    if can_reuse_cf && !preserved_basis
         can_reuse_cf = false
     end
 
@@ -564,7 +583,7 @@ function dual!(
                         saved_weights_idx[i] = m.pivot_var[i]
                     end
                 end
-                fstat = internal_factorize!(m)
+                fstat = internal_factorize!(m; mat_hash = cur_mat_hash)
                 if fstat != 0
                     m.problem_status = CLP_STATUS_ERROR
                     break
@@ -582,7 +601,7 @@ function dual!(
                 end
             end
 
-            fstat = internal_factorize!(m)
+            fstat = internal_factorize!(m; mat_hash = cur_mat_hash)
             if fstat != 0
                 m.problem_status = CLP_STATUS_ERROR
                 break
@@ -716,6 +735,7 @@ function dual!(
         m.problem_status = -1
         ret_code = -1
         drs_alt_nnz = 0
+        spare_int0 = 0
         iter_before_inner = m.number_iterations
         max_zero_step = (!is_perturbed && !perturbation_done && perturbation < 100) ? 20 : 0
         dl_exit, prob_st, ret_code, n_iters, chg_made, prog_flg, mso,
@@ -917,7 +937,7 @@ function dual!(
     if need_primal_cleanup
         prev_iters = m.number_iterations
         rem_iters = max(0, max_iterations - prev_iters)
-        primal!(m; max_iterations = rem_iters, warm_start = true)
+        primal!(m; max_iterations = rem_iters, warm_start = true, mat_hash = cur_mat_hash)
         m.number_iterations += prev_iters
     elseif m.cf.lu.nrows == nrows && m.cf.lu.ncols == nrows && m.cf.lu.status == 0 && m.fact_hash != UInt64(0)
         m.basis_hash = _sm_basis_hash(m)
@@ -1090,6 +1110,7 @@ function primal!(
     max_iterations::Int = m.max_iterations,
     warm_start::Bool = false,
     scaling::Int = m.scaling_flag,
+    mat_hash::UInt64 = UInt64(0),
 )::Int
     nrows = m.nrows
     ncols = m.ncols
@@ -1105,7 +1126,7 @@ function primal!(
     end
 
     if nrows == 0
-        return dual!(m; max_iterations = max_iterations, warm_start = warm_start, scaling = scaling)
+        return dual!(m; max_iterations = max_iterations, warm_start = warm_start, scaling = scaling, mat_hash = mat_hash)
     end
 
     m.max_iterations = max_iterations
@@ -1135,6 +1156,7 @@ function primal!(
     elseif !m.has_row_copy
         build_row_copy!(m)
     end
+    cur_mat_hash = (!warm_start || mat_hash == UInt64(0)) ? _sm_matrix_hash(m) : mat_hash
     create_rim!(m)
 
     elems = _sm_active_elements(m)
@@ -1164,7 +1186,7 @@ function primal!(
         r1_nnz = 0
         m.pcs_pivot_seq = 0
 
-        fstat = internal_factorize!(m)
+        fstat = internal_factorize!(m; mat_hash = cur_mat_hash)
         if fstat != 0
             m.problem_status = CLP_STATUS_ERROR
             break

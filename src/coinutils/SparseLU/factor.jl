@@ -2208,13 +2208,8 @@ function go_sparse!(lu::SparseLU)::Nothing
     nr = lu.nrows
     if lu.sparse_threshold == 0
         if nr > 300
-            if nr < 10000
-                lu.sparse_threshold = min(div(nr, 6), 500)
-                lu.sparse_threshold2 = div(nr, 2)
-            else
-                lu.sparse_threshold = 500
-                lu.sparse_threshold2 = max(500, nr >> 3)
-            end
+            lu.sparse_threshold = min(div(nr, 16), 64)
+            lu.sparse_threshold2 = lu.sparse_threshold
         else
             lu.sparse_threshold = 0
             lu.sparse_threshold2 = 0

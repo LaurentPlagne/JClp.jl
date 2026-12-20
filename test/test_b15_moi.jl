@@ -13,6 +13,8 @@ import MathOptInterface as MOI
         @test MOI.get(opt, MOI.RawOptimizerAttribute("algorithm")) == "initial"
         @test MOI.get(opt, MOI.RawOptimizerAttribute("max_iterations")) == Int(typemax(Int32))
         @test MOI.get(opt, MOI.RawOptimizerAttribute("perturbation")) == 50
+        @test MOI.get(opt, MOI.RawOptimizerAttribute("use_basis_cache")) === true
+        @test MOI.get(opt, MOI.RawOptimizerAttribute("defer_warm_perturbation")) === true
         @test MOI.get(opt, MOI.TerminationStatus()) == MOI.OPTIMIZE_NOT_CALLED
         @test MOI.get(opt, MOI.PrimalStatus()) == MOI.NO_SOLUTION
         @test MOI.get(opt, MOI.DualStatus()) == MOI.NO_SOLUTION
@@ -25,6 +27,8 @@ import MathOptInterface as MOI
         MOI.set(opt, MOI.RawOptimizerAttribute("max_iterations"), 1234)
         MOI.set(opt, MOI.RawOptimizerAttribute("algorithm"), "dual")
         MOI.set(opt, MOI.RawOptimizerAttribute("perturbation"), 102)
+        MOI.set(opt, MOI.RawOptimizerAttribute("use_basis_cache"), false)
+        MOI.set(opt, MOI.RawOptimizerAttribute("defer_warm_perturbation"), false)
         MOI.set(opt, MOI.Name(), "my_lp")
         MOI.empty!(opt)
         @test MOI.is_empty(opt)
@@ -33,6 +37,8 @@ import MathOptInterface as MOI
         @test MOI.get(opt, MOI.RawOptimizerAttribute("max_iterations")) == 1234
         @test MOI.get(opt, MOI.RawOptimizerAttribute("algorithm")) == "dual"
         @test MOI.get(opt, MOI.RawOptimizerAttribute("perturbation")) == 102
+        @test MOI.get(opt, MOI.RawOptimizerAttribute("use_basis_cache")) === false
+        @test MOI.get(opt, MOI.RawOptimizerAttribute("defer_warm_perturbation")) === false
         @test MOI.get(opt, MOI.Name()) == ""
 
         # Invalid RawOptimizerAttribute errors
@@ -44,6 +50,8 @@ import MathOptInterface as MOI
         @test_throws MOI.SetAttributeNotAllowed MOI.set(opt, MOI.RawOptimizerAttribute("max_iterations"), -5)
         @test_throws MOI.SetAttributeNotAllowed MOI.set(opt, MOI.RawOptimizerAttribute("perturbation"), "auto")
         @test_throws MOI.SetAttributeNotAllowed MOI.set(opt, MOI.RawOptimizerAttribute("perturbation"), true)
+        @test_throws MOI.SetAttributeNotAllowed MOI.set(opt, MOI.RawOptimizerAttribute("use_basis_cache"), 1)
+        @test_throws MOI.SetAttributeNotAllowed MOI.set(opt, MOI.RawOptimizerAttribute("defer_warm_perturbation"), "yes")
 
         # Keyword constructor, duplicate terms, affine constant, obj constant, & all 3 algorithms
         # min 2*x1 + 3*x2 + 10 s.t. x1 + x2 + 1 >= 5, 0 <= x1 <= 10, x2 >= 0 -> opt x1=4, x2=0, obj=18
@@ -252,5 +260,146 @@ import MathOptInterface as MOI
             ],
             warn_unsupported = false,
         )
+    end
+
+    @testset "In-place modifications, warm-start reoptimize! & BasisCache" begin
+        # 1. Through CachingOptimizer + LazyBridgeOptimizer on a scaled LP:
+        #    modifications must NOT trigger copy_to (opt.inner stays ===),
+        #    and returning to a prior point uses BasisCache in 0 iterations.
+        opt = JClp.Optimizer(; presolve = true, silent = true)
+        m = MOI.instantiate(() -> opt; with_bridge_type = Float64)
+        x = MOI.add_variables(m, 2)
+        c_x1_lo = MOI.add_constraint(m, x[1], MOI.GreaterThan(0.0))
+        c_x1_hi = MOI.add_constraint(m, x[1], MOI.LessThan(20.0))
+        MOI.add_constraint(m, x[2], MOI.GreaterThan(0.0))
+        # Coefficients outside [0.5, 2.0] so equilibrium scaling activates
+        c1 = MOI.add_constraint(m, 10.0 * x[1] + 1.0 * x[2], MOI.LessThan(40.0))
+        c2 = MOI.add_constraint(m, 1.0 * x[1] + 10.0 * x[2], MOI.LessThan(100.0))
+        c3 = MOI.add_constraint(m, 1.0 * x[1], MOI.LessThan(50.0))
+        MOI.set(m, MOI.ObjectiveSense(), MOI.MAX_SENSE)
+        MOI.set(
+            m,
+            MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+            10.0 * x[1] + 1.0 * x[2] + 5.0,
+        )
+        MOI.optimize!(m)
+        inner0 = opt.inner
+        @test opt.has_basis
+        @test opt.inner.has_scale
+        @test MOI.get(m, MOI.TerminationStatus()) == MOI.OPTIMAL
+        @test MOI.get(m, MOI.ObjectiveValue()) ≈ 45.0 atol=1e-8
+        @test MOI.get(m, MOI.DualObjectiveValue()) ≈ 45.0 atol=1e-8
+
+        # RHS change: stays in-place, TerminationStatus resets until re-solve
+        MOI.set(m, MOI.ConstraintSet(), c1, MOI.LessThan(10.0))
+        @test MOI.get(m, MOI.TerminationStatus()) == MOI.OPTIMIZE_NOT_CALLED
+        @test opt.has_basis
+        MOI.optimize!(m)
+        @test opt.inner === inner0
+        @test MOI.get(m, MOI.TerminationStatus()) == MOI.OPTIMAL
+        @test MOI.get(m, MOI.ObjectiveValue()) ≈ 15.0 atol=1e-8
+        @test MOI.get(m, MOI.DualObjectiveValue()) ≈ 15.0 atol=1e-8
+        @test MOI.get(m, MOI.ConstraintDual(), c1) ≈ -1.0 atol=1e-8
+
+        # Return to initial RHS: BasisCache selects point 1 in 0 iterations
+        MOI.set(m, MOI.ConstraintSet(), c1, MOI.LessThan(40.0))
+        MOI.optimize!(m)
+        @test opt.inner === inner0
+        @test MOI.get(m, MOI.SimplexIterations()) == 0
+        @test MOI.get(m, MOI.ObjectiveValue()) ≈ 45.0 atol=1e-8
+        @test MOI.get(m, MOI.DualObjectiveValue()) ≈ 45.0 atol=1e-8
+
+        # Simultaneous variable bound, row constant, existing matrix coeff,
+        # objective coeff and objective constant modifications stay in-place
+        MOI.set(m, MOI.ConstraintSet(), c_x1_hi, MOI.LessThan(3.0))
+        MOI.set(m, MOI.ConstraintSet(), c_x1_lo, MOI.GreaterThan(0.5))
+        MOI.modify(m, c1, MOI.ScalarConstantChange(2.0))
+        MOI.modify(m, c1, MOI.ScalarCoefficientChange(x[1], 5.0))
+        MOI.modify(
+            m,
+            MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+            MOI.ScalarCoefficientChange(x[1], 12.0),
+        )
+        MOI.modify(
+            m,
+            MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+            MOI.ScalarConstantChange(1.5),
+        )
+        MOI.optimize!(m)
+        @test opt.inner === inner0
+        @test MOI.get(m, MOI.TerminationStatus()) == MOI.OPTIMAL
+        # Compare against a fresh cold solve
+        cold_opt = JClp.Optimizer(; presolve = true, silent = true)
+        cold = MOI.instantiate(() -> cold_opt; with_bridge_type = Float64)
+        cx = MOI.add_variables(cold, 2)
+        MOI.add_constraint(cold, cx[1], MOI.GreaterThan(0.5))
+        MOI.add_constraint(cold, cx[1], MOI.LessThan(3.0))
+        MOI.add_constraint(cold, cx[2], MOI.GreaterThan(0.0))
+        cc1 = MOI.add_constraint(cold, 5.0 * cx[1] + 1.0 * cx[2] + 2.0, MOI.LessThan(40.0))
+        cc2 = MOI.add_constraint(cold, 1.0 * cx[1] + 10.0 * cx[2], MOI.LessThan(100.0))
+        MOI.add_constraint(cold, 1.0 * cx[1], MOI.LessThan(50.0))
+        MOI.set(cold, MOI.ObjectiveSense(), MOI.MAX_SENSE)
+        MOI.set(
+            cold,
+            MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(),
+            12.0 * cx[1] + 1.0 * cx[2] + 1.5,
+        )
+        MOI.optimize!(cold)
+        @test MOI.get(m, MOI.ObjectiveValue()) ≈ MOI.get(cold, MOI.ObjectiveValue()) atol=1e-8
+        @test MOI.get(m, MOI.DualObjectiveValue()) ≈ MOI.get(cold, MOI.DualObjectiveValue()) atol=1e-8
+        @test MOI.get(m, MOI.VariablePrimal(), x[1]) ≈ MOI.get(cold, MOI.VariablePrimal(), cx[1]) atol=1e-8
+        @test MOI.get(m, MOI.VariablePrimal(), x[2]) ≈ MOI.get(cold, MOI.VariablePrimal(), cx[2]) atol=1e-8
+        @test MOI.get(m, MOI.ConstraintDual(), c1) ≈ MOI.get(cold, MOI.ConstraintDual(), cc1) atol=1e-8
+        @test MOI.get(m, MOI.ConstraintDual(), c2) ≈ MOI.get(cold, MOI.ConstraintDual(), cc2) atol=1e-8
+
+        # Switch ObjectiveSense to MIN_SENSE and replace ObjectiveFunction in-place
+        MOI.set(m, MOI.ObjectiveSense(), MOI.MIN_SENSE)
+        MOI.set(m, MOI.ObjectiveFunction{MOI.VariableIndex}(), x[1])
+        MOI.optimize!(m)
+        @test opt.inner === inner0
+        @test MOI.get(m, MOI.ObjectiveValue()) ≈ 0.5 atol=1e-8
+        @test MOI.get(m, MOI.DualObjectiveValue()) ≈ 0.5 atol=1e-8
+        @test MOI.get(m, MOI.ConstraintDual(), c_x1_lo) ≈ 1.0 atol=1e-8
+
+        # Absent sparsity entry triggers ModifyConstraintNotAllowed -> CachingOptimizer falls back to copy_to
+        MOI.modify(m, c3, MOI.ScalarCoefficientChange(x[2], 1.0))
+        MOI.optimize!(m)
+        @test opt.inner !== inner0
+        @test MOI.get(m, MOI.TerminationStatus()) == MOI.OPTIMAL
+        @test MOI.get(m, MOI.ObjectiveValue()) ≈ 0.5 atol=1e-8
+
+        # Direct optimizer: overlapping variable bounds throw SetAttributeNotAllowed
+        src_ovl = MOI.Utilities.Model{Float64}()
+        vx = MOI.add_variable(src_ovl)
+        c_gt = MOI.add_constraint(src_ovl, vx, MOI.GreaterThan(0.0))
+        o_ovl = JClp.Optimizer(; silent = true)
+        imap_ovl = MOI.copy_to(o_ovl, src_ovl)
+        # Simulate overlapping flag on column 1
+        o_ovl.col_bound_flags[1] |= UInt8(4) # _BOUND_EQ
+        @test_throws MOI.SetAttributeNotAllowed MOI.set(
+            o_ovl, MOI.ConstraintSet(), imap_ovl[c_gt], MOI.GreaterThan(1.0),
+        )
+        @test_throws MOI.SetAttributeNotAllowed MOI.set(
+            o_ovl, MOI.ConstraintSet(), MOI.ConstraintIndex{MOI.VariableIndex,MOI.EqualTo{Float64}}(1), MOI.EqualTo(1.0),
+        )
+
+        # Warm-start in-place works with algorithm="primal" and algorithm="dual"
+        for alg in ("dual", "primal")
+            oa = JClp.Optimizer(; algorithm = alg, presolve = false, use_basis_cache = false, silent = true)
+            ma = MOI.instantiate(() -> oa; with_bridge_type = Float64)
+            xa = MOI.add_variables(ma, 2)
+            MOI.add_constraint.(ma, xa, MOI.GreaterThan(0.0))
+            ca = MOI.add_constraint(ma, 1.0 * xa[1] + 1.0 * xa[2], MOI.LessThan(4.0))
+            MOI.set(ma, MOI.ObjectiveSense(), MOI.MAX_SENSE)
+            MOI.set(ma, MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}}(), 2.0 * xa[1] + 1.0 * xa[2])
+            MOI.optimize!(ma)
+            ia0 = oa.inner
+            @test MOI.get(ma, MOI.ObjectiveValue()) ≈ 8.0 atol=1e-8
+            MOI.set(ma, MOI.ConstraintSet(), ca, MOI.LessThan(7.0))
+            MOI.optimize!(ma)
+            @test oa.inner === ia0
+            @test MOI.get(ma, MOI.ObjectiveValue()) ≈ 14.0 atol=1e-8
+            @test MOI.get(ma, MOI.DualObjectiveValue()) ≈ 14.0 atol=1e-8
+        end
     end
 end

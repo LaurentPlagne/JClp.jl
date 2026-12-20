@@ -637,4 +637,35 @@ end
             @test all(isfinite, mp_lim.row_activity)
         end
     end
+
+    @testset "Triangular crash_basis! (0 allocations, nonsingular & dual! parity)" begin
+        sample_dir = "/Users/laurentplagne/Projects/Clp/parity/data/Sample"
+        if isdir(sample_dir)
+            for fname in ("afiro.mps", "brandy.mps", "e226.mps")
+                path = joinpath(sample_dir, fname)
+                isfile(path) || continue
+                m_c = JClp.read_mps!(JClp.ClpSimplexModel(), path)
+                JClp.scale_model!(m_c; mode = m_c.scaling_flag)
+                JClp.build_row_copy!(m_c)
+                np = JClp.crash_basis!(m_c)
+                @test np >= 0
+                @test (@allocated JClp.crash_basis!(m_c)) == 0
+                # Exact basis size and valid factorization
+                n_basic = count(s -> (s & JClp.CLP_STATUS_MASK) == JClp.CLP_STATUS_BASIC, m_c.status)
+                @test n_basic == m_c.nrows
+                @test length(unique(m_c.pivot_var)) == m_c.nrows
+                JClp.create_rim!(m_c; init_nlc = false)
+                @test JClp.internal_factorize!(m_c) == 0
+
+                # dual! with crash=true and crash=false reach identical optimal objective & KKT
+                m_true = JClp.read_mps!(JClp.ClpSimplexModel(), path)
+                m_false = JClp.read_mps!(JClp.ClpSimplexModel(), path)
+                @test JClp.dual!(m_true; crash = true) == JClp.CLP_STATUS_OPTIMAL
+                @test JClp.dual!(m_false; crash = false) == JClp.CLP_STATUS_OPTIMAL
+                @test m_true.objective_value ≈ m_false.objective_value atol=1e-6 rtol=1e-8
+                assert_kkt_optimal(m_true; tol = 1e-6)
+                assert_kkt_optimal(m_false; tol = 1e-6)
+            end
+        end
+    end
 end

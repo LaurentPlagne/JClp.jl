@@ -396,6 +396,7 @@ function clp_dual_while_iterating!(
         )
 
         # 6. Matrix transposeTimes
+        spare_int0 = 0
         if number_threads < -1
             spare_int0 = 1
         end
@@ -755,10 +756,10 @@ function clp_dual_while_iterating!(
             )
         end
 
-        if what_next == 1
-            problem_status = -2
-        elseif what_next == 0 && max_zero_step > 0
-            if theta <= dual_tol
+        if max_zero_step > 0 && what_next != 2
+            dual_obj_step = abs(dual_in * dual_out)
+            if theta <= dual_tol ||
+               dual_obj_step <= 1.0e-11 * (obj_scale * rhs_scale) * max(1.0, abs(objective_value))
                 consec_zero_steps += 1
                 if consec_zero_steps >= max_zero_step
                     problem_status = -2
@@ -767,6 +768,9 @@ function clp_dual_while_iterating!(
             else
                 consec_zero_steps = 0
             end
+        end
+        if what_next == 1
+            problem_status = -2
         elseif what_next == 2
             problem_status = 3
             return_code = 3

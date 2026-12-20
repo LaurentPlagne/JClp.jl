@@ -18,12 +18,9 @@ end
 
 BasisCache() = BasisCache(nothing, UInt64(0), _BasisSnapshot[])
 
-function _basis_cache_signature(m::ClpSimplexModel)
-    h = _sm_hash_mix(_sm_matrix_hash(m), reinterpret(UInt64, m.obj_sense))
-    for c in m.objective
-        h = _sm_hash_mix(h, reinterpret(UInt64, c))
-    end
-    return h
+function _basis_cache_signature(m::ClpSimplexModel, mat_hash::UInt64 = _sm_matrix_hash(m))::UInt64
+    h = _sm_hash_mix(mat_hash, UInt64(m.nrows))
+    return _sm_hash_mix(h, UInt64(m.ncols))
 end
 
 function _bound_violation(activity, lower, upper, tol)
@@ -43,21 +40,25 @@ function _select_cached_basis!(m::ClpSimplexModel, cache::BasisCache)
     # Score the saved primal points against the new bounds. Only the chosen
     # basis incurs a refactorization. A tie keeps the most recent basis.
     best_score = _basis_score(m, m.col_activity, m.row_activity)
-    best = nothing
-    for snapshot in Iterators.reverse(cache.history)
+    history = cache.history
+    best_idx = 0
+    for i in length(history):-1:1
         best_score <= m.primal_tol && break
+        snapshot = history[i]
         snapshot.status == m.status && continue
         score = _basis_score(m, snapshot.columns, snapshot.rows)
         if score + m.primal_tol < best_score
             best_score = score
-            best = snapshot
+            best_idx = i
         end
     end
-    if best !== nothing
+    if best_idx > 0
+        best = history[best_idx]
         copyto!(m.status, best.status)
         copyto!(m.col_activity, best.columns)
         copyto!(m.row_activity, best.rows)
         m.fact_hash = UInt64(0)
+        m.basis_hash = UInt64(0)
         m.drs_weights_stale = true
     end
     return nothing
@@ -85,7 +86,7 @@ Solve one LP in a sequence. Pass `warm_start=true` to reuse the previous basis.
 `defer_warm_perturbation=true` delays automatic cost perturbation on warm starts.
 With a `BasisCache()`, warm starts can reuse an older basis when its saved primal
 point violates the new bounds less. A cold start, unsuccessful solve, model
-reload, or change of matrix or objective starts a new history.
+reload, or change of matrix starts a new history.
 """
 function reoptimize!(
     m::ClpSimplexModel;
@@ -95,8 +96,10 @@ function reoptimize!(
     basis_cache::Union{Nothing,BasisCache} = nothing,
     max_iterations::Int = m.max_iterations,
 )::Int
+    mat_hash = UInt64(0)
     if basis_cache !== nothing
-        signature = _basis_cache_signature(m)
+        mat_hash = _sm_matrix_hash(m)
+        signature = _basis_cache_signature(m, mat_hash)
         if warm_start && m.problem_status == CLP_STATUS_OPTIMAL &&
            basis_cache.matrix === m.mat_elements && basis_cache.signature == signature
             _select_cached_basis!(m, basis_cache)
@@ -114,7 +117,8 @@ function reoptimize!(
         if !warm_start && cold_presolve && _sm_bounds_feasible(m)
             initial_solve!(m; max_iterations)
         else
-            dual!(m; warm_start, max_iterations, defer_warm_perturbation)
+            dual!(m; warm_start, max_iterations, defer_warm_perturbation,
+                  mat_hash = warm_start ? mat_hash : UInt64(0))
         end
     finally
         m.max_iterations = configured_limit
@@ -124,7 +128,8 @@ function reoptimize!(
         if status == CLP_STATUS_OPTIMAL
             # Cold simplex may have changed the matrix scaling.
             if !warm_start
-                basis_cache.signature = _basis_cache_signature(m)
+                post_hash = m.fact_hash != UInt64(0) ? m.fact_hash : _sm_matrix_hash(m)
+                basis_cache.signature = _basis_cache_signature(m, post_hash)
             end
             _remember_basis!(basis_cache, m)
         else

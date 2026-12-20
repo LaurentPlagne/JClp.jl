@@ -194,12 +194,14 @@ function btran_u_sparsish!(
     return nnz
 end
 
-# --- BTRAN U: Hypersparse DFS ---
+# --- BTRAN U: Hypersparse DFS (Gilbert-Peierls two-phase with early bailout) ---
 function btran_u_sparse!(
     lu::SparseLU,
     region::AbstractVector{Float64},
     indices::AbstractVector{Int32},
     nnz_in::Int,
+    bailout_nodes::Int = typemax(Int),
+    bailout_steps::Int = typemax(Int),
 )::Int
     tol = lu.zero_tol
     start_row = lu.start_row_u
@@ -214,34 +216,63 @@ function btran_u_sparse!(
     mark = lu.sparse_mark
 
     n_list = 0
+    steps = bailout_steps
     @inbounds for k in 1:nnz_in
         kpiv32 = indices[k]
         kpiv = Int(kpiv32)
-        stack[1] = kpiv32
-        next[1] = (Int(start_row[kpiv]) + Int(len_row[kpiv]) - 1) % Int32
-        n_stack = 1
-        while n_stack > 0
-            kpiv = Int(stack[n_stack])
-            n_stack -= 1
-            if mark[kpiv] != UInt8(1)
-                j = Int(next[n_stack + 1])
-                if j >= Int(start_row[kpiv])
-                    next_kpiv32 = idx_col[j]
-                    next_kpiv = Int(next_kpiv32)
-                    j -= 1
-                    n_stack += 1
-                    next[n_stack] = j % Int32
-                    if mark[next_kpiv] == UInt8(0)
-                        j2 = Int(start_row[next_kpiv]) + Int(len_row[next_kpiv]) - 1
-                        n_stack += 1
-                        stack[n_stack] = next_kpiv32
-                        mark[next_kpiv] = UInt8(2)
-                        next[n_stack] = j2 % Int32
+        if mark[kpiv] == UInt8(0)
+            n_stack = 1
+            if n_list + n_stack > bailout_nodes
+                for i in 1:n_list
+                    mark[Int(list[i])] = UInt8(0)
+                end
+                return -1
+            end
+            stack[1] = kpiv32
+            mark[kpiv] = UInt8(2)
+            next[1] = (Int(start_row[kpiv]) + Int(len_row[kpiv]) - 1) % Int32
+            while n_stack > 0
+                steps -= 1
+                if steps <= 0
+                    for i in 1:n_list
+                        mark[Int(list[i])] = UInt8(0)
                     end
-                else
-                    n_list += 1
-                    list[n_list] = kpiv % Int32
-                    mark[kpiv] = UInt8(1)
+                    for i in 1:n_stack
+                        mark[Int(stack[i])] = UInt8(0)
+                    end
+                    return -1
+                end
+                kpiv = Int(stack[n_stack])
+                n_stack -= 1
+                if mark[kpiv] != UInt8(1)
+                    j = Int(next[n_stack + 1])
+                    if j >= Int(start_row[kpiv])
+                        next_kpiv32 = idx_col[j]
+                        next_kpiv = Int(next_kpiv32)
+                        j -= 1
+                        n_stack += 1
+                        next[n_stack] = j % Int32
+                        if mark[next_kpiv] == UInt8(0)
+                            if n_list + n_stack >= bailout_nodes
+                                for i in 1:n_list
+                                    mark[Int(list[i])] = UInt8(0)
+                                end
+                                for i in 1:n_stack
+                                    mark[Int(stack[i])] = UInt8(0)
+                                end
+                                return -1
+                            end
+                            j2 = Int(start_row[next_kpiv]) + Int(len_row[next_kpiv]) - 1
+                            n_stack += 1
+                            stack[n_stack] = next_kpiv32
+                            mark[next_kpiv] = UInt8(2)
+                            next[n_stack] = j2 % Int32
+                        end
+                    else
+                        n_list += 1
+                        list[n_list] = kpiv % Int32
+                        mark[kpiv] = UInt8(1)
+                    end
                 end
             end
         end
@@ -279,7 +310,7 @@ function btran_u!(
     smallest::Int,
 )::Int
     go_sparse = 0
-    if lu.sparse_threshold > 0
+    if lu.sparse_threshold > 0 && nnz_in <= 8
         if lu.btran_avg_after_u != 0.0
             est = Float64(nnz_in) * lu.btran_avg_after_u
             if est < Float64(lu.sparse_threshold)
@@ -291,12 +322,13 @@ function btran_u!(
             go_sparse = nnz_in < lu.sparse_threshold ? 2 : 0
         end
     end
-    if go_sparse == 0
-        return btran_u_densish!(lu, region, indices, smallest)
+    if go_sparse == 2
+        res = btran_u_sparse!(lu, region, indices, nnz_in, min(div(lu.nrows, 16), 48), min(div(lu.nrows, 4), 128))
+        return res >= 0 ? res : btran_u_densish!(lu, region, indices, smallest)
     elseif go_sparse == 1
         return btran_u_sparsish!(lu, region, indices, nnz_in, smallest)
     else
-        return btran_u_sparse!(lu, region, indices, nnz_in)
+        return btran_u_densish!(lu, region, indices, smallest)
     end
 end
 
@@ -391,7 +423,7 @@ function btran_r!(
     if nnz_in == 0
         return 0
     end
-    if nnz_in < (lu.sparse_threshold << 2) || (lu.nl == 0 && lu.has_sparse)
+    if nnz_in <= lu.nrows && (nnz_in < min(lu.sparse_threshold, 32) || (lu.nl == 0 && lu.has_sparse && nnz_in < 32))
         nnz = btran_r_sparse!(lu, region, indices, nnz_in)
         if lu.collect_statistics
             lu.btran_count_after_r += Float64(nnz)
@@ -562,12 +594,14 @@ function btran_l_sparsish!(
     return nnz
 end
 
-# --- BTRAN L: Hypersparse DFS ---
+# --- BTRAN L: Hypersparse DFS (Gilbert-Peierls two-phase with early bailout) ---
 function btran_l_sparse!(
     lu::SparseLU,
     region::AbstractVector{Float64},
     indices::AbstractVector{Int32},
     nnz_in::Int,
+    bailout_nodes::Int = typemax(Int),
+    bailout_steps::Int = typemax(Int),
 )::Int
     tol = lu.zero_tol
     el_l = lu.element_row_l
@@ -580,24 +614,51 @@ function btran_l_sparse!(
     mark = lu.sparse_mark
 
     n_list = 0
+    steps = bailout_steps
     @inbounds for k in 1:nnz_in
         kpiv32 = indices[k]
         kpiv = Int(kpiv32)
         if mark[kpiv] == UInt8(0) && region[kpiv] != 0.0
-            stack[1] = kpiv32
-            j = Int(start_row[kpiv + 1]) - 1
             n_stack = 1
+            if n_list + n_stack > bailout_nodes
+                for i in 1:n_list
+                    mark[Int(list[i])] = UInt8(0)
+                end
+                return -1
+            end
+            stack[1] = kpiv32
+            mark[kpiv] = UInt8(1)
+            j = Int(start_row[kpiv + 1]) - 1
             while n_stack >= 1
+                steps -= 1
+                if steps <= 0
+                    for i in 1:n_list
+                        mark[Int(list[i])] = UInt8(0)
+                    end
+                    for i in 1:n_stack
+                        mark[Int(stack[i])] = UInt8(0)
+                    end
+                    return -1
+                end
                 if j >= Int(start_row[kpiv])
                     jpiv32 = idx_col[j]
                     jpiv = Int(jpiv32)
                     j -= 1
                     next[n_stack] = j % Int32
                     if mark[jpiv] == UInt8(0)
+                        n_stack += 1
+                        if n_list + n_stack > bailout_nodes
+                            for i in 1:n_list
+                                mark[Int(list[i])] = UInt8(0)
+                            end
+                            for i in 1:(n_stack - 1)
+                                mark[Int(stack[i])] = UInt8(0)
+                            end
+                            return -1
+                        end
                         kpiv32 = jpiv32
                         kpiv = jpiv
                         j = Int(start_row[kpiv + 1]) - 1
-                        n_stack += 1
                         stack[n_stack] = kpiv32
                         mark[kpiv] = UInt8(1)
                         next[n_stack] = j % Int32
@@ -605,7 +666,6 @@ function btran_l_sparse!(
                 else
                     n_list += 1
                     list[n_list] = kpiv % Int32
-                    mark[kpiv] = UInt8(1)
                     n_stack -= 1
                     if n_stack >= 1
                         kpiv = Int(stack[n_stack])
@@ -648,8 +708,10 @@ function btran_l!(
     nnz = nnz_in
     nr = lu.nrows
     if lu.nl == 0 && lu.ndense == 0
-        if lu.has_sparse || nnz < nr
+        if nnz <= nr
             return nnz
+        else
+            return _scan_range_tol!(region, indices, 0, 1, nr, lu.zero_tol)
         end
     end
 
@@ -717,14 +779,15 @@ function btran_l!(
         go_sparse = 0
     end
 
-    if go_sparse == -1
-        return btran_l_densish!(lu, region, indices)
-    elseif go_sparse == 0
-        return btran_l_by_row!(lu, region, indices)
+    if go_sparse == 2
+        res = btran_l_sparse!(lu, region, indices, nnz, _sparse_bailout_nodes(lu), _sparse_bailout_steps(lu))
+        return res >= 0 ? res : btran_l_by_row!(lu, region, indices)
     elseif go_sparse == 1
         return btran_l_sparsish!(lu, region, indices, nnz)
+    elseif go_sparse == 0
+        return btran_l_by_row!(lu, region, indices)
     else
-        return btran_l_sparse!(lu, region, indices, nnz)
+        return btran_l_densish!(lu, region, indices)
     end
 end
 

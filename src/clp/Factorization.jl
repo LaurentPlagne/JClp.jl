@@ -248,10 +248,13 @@ function clp_fact_factorize_packed!(
     while lu.status == -99
         lu.sparse_threshold = 0
         lu.sparse_threshold2 = 0
+        lu.has_sparse = false
+        lu.has_row_l = false
         lu.len_area_r = 0
 
         n_elems = n_row_basic + clp_mat_count_basis(mat_lengths, col_slice, n_col_basic)
-        area_elems = 3 * n_basic + 3 * n_elems + 20000
+        pad = n_basic >= 100 ? 20000 : max(1024, 2 * n_basic * n_basic)
+        area_elems = 3 * n_basic + 3 * n_elems + pad
         allocate_areas!(lu, nrows, n_basic, area_elems, 2 * area_elems; already_scaled = false)
 
         len_row = lu.len_row_u
@@ -315,6 +318,11 @@ function clp_fact_factorize_packed!(
         end
     end
 
+    # Restore dense_threshold unconditionally after sparse retry (whether status is 0 or -1)
+    if saved_dense_threshold != 0
+        lu.dense_threshold = saved_dense_threshold
+    end
+
     if lu.status == 0
         perm_back = lu.permute_back
         piv_back = lu.pivot_col_back
@@ -332,11 +340,10 @@ function clp_fact_factorize_packed!(
         end
         finalize_basis_permutation!(lu)
         check_sparse!(lu)
-    elseif lu.status == -1
-        # Sparse LU confirmed genuine singularity: restore dense_threshold for future bases
-        if saved_dense_threshold != 0
-            lu.dense_threshold = saved_dense_threshold
+        if lu.nrows >= 1000
+            go_sparse!(lu)
         end
+    elseif lu.status == -1
         # Leave pivot_variable in useful form for cleaning singular basis:
         # pivot_variable[r] = sequence of basic variable that pivoted on row r,
         # or Int32(-1) if row r was unpivoted.
@@ -386,6 +393,8 @@ function clp_fact_factorize_csc!(
     lu = cf.lu
     lu.sparse_threshold = 0
     lu.sparse_threshold2 = 0
+    lu.has_sparse = false
+    lu.has_row_l = false
     lu.len_area_r = 0
 
     allocate_areas!(lu, nrows, ncols, area_l, area_u; already_scaled = false)
@@ -433,6 +442,9 @@ function clp_fact_reorder_and_finalize!(
     finalize_basis_permutation!(lu)
     if do_check_sparse
         check_sparse!(lu)
+        if lu.nrows >= 1000
+            go_sparse!(lu)
+        end
     end
     return nothing
 end

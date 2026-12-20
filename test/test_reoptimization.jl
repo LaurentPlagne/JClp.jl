@@ -32,7 +32,7 @@ end
         m.objective[1] = 1.0
         @test solve(true) == JClp.CLP_STATUS_OPTIMAL
         @test iszero(m.objective_value)
-        @test length(cache.history) == 1
+        @test length(cache.history) == 4
         for _ in 1:5
             @test solve(true) == JClp.CLP_STATUS_OPTIMAL
         end
@@ -69,5 +69,38 @@ end
         @test m.number_iterations == reference.number_iterations
         @test m.status == reference.status
         @test m.objective_value == reference.objective_value
+    end
+
+    # BasisCache reuses cached bases across simultaneous bound and objective changes.
+    let m = load_pair!(JClp.ClpSimplexModel()), cache = JClp.BasisCache()
+        solve(warm) = JClp.reoptimize!(m; warm_start=warm, defer_warm_perturbation=true,
+                                       basis_cache=cache)
+        @test solve(false) == JClp.CLP_STATUS_OPTIMAL
+        @test m.objective_value ≈ -4.0
+        @test length(cache.history) == 1
+
+        m.row_upper .= (8.0, 6.0)
+        m.objective[1] = -3.0
+        @test solve(true) == JClp.CLP_STATUS_OPTIMAL
+        @test m.objective_value ≈ -18.0
+        @test check_kkt_optimal(m).ok
+        @test length(cache.history) == 2
+
+        # Switch back to vertex A bounds AND change objective again: vertex A is selected in 0 pivots.
+        m.row_upper .= (4.0, 10.0)
+        m.objective[1] = -2.0
+        @test solve(true) == JClp.CLP_STATUS_OPTIMAL
+        @test m.number_iterations == 0
+        @test m.objective_value ≈ -8.0
+        @test check_kkt_optimal(m).ok
+        @test length(cache.history) == 3
+
+        # Switch back to vertex B bounds AND flip objective sign: history is retained, exact opt & KKT.
+        m.row_upper .= (8.0, 6.0)
+        m.objective[1] = 2.0
+        @test solve(true) == JClp.CLP_STATUS_OPTIMAL
+        @test iszero(m.objective_value)
+        @test check_kkt_optimal(m).ok
+        @test length(cache.history) == 4
     end
 end

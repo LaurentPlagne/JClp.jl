@@ -43,10 +43,15 @@ mutable struct MOIOptimizer <: MOI.AbstractOptimizer
     max_iterations::Int
     algorithm::String
     perturbation::Int
+    use_basis_cache::Bool
+    defer_warm_perturbation::Bool
     sense::MOI.OptimizationSense
     obj_constant::Float64
     has_objective::Bool
+    has_basis::Bool
     has_solved::Bool
+    scale_checked::Bool
+    basis_cache::JClp.BasisCache
     solve_time::Float64
     name::String
     col_bound_flags::Vector{UInt8}
@@ -62,10 +67,15 @@ function MOIOptimizer(; kwargs...)
         Int(typemax(Int32)),
         "initial",
         50,
+        true,
+        true,
         MOI.FEASIBILITY_SENSE,
         0.0,
         false,
         false,
+        false,
+        false,
+        JClp.BasisCache(),
         0.0,
         "",
         UInt8[],
@@ -89,6 +99,7 @@ function MOI.is_empty(opt::MOIOptimizer)::Bool
            opt.inner.ncols == 0 &&
            opt.sense == MOI.FEASIBILITY_SENSE &&
            !opt.has_objective &&
+           !opt.has_basis &&
            !opt.has_solved &&
            isempty(opt.name) &&
            isempty(opt.col_bound_flags) &&
@@ -102,7 +113,12 @@ function MOI.empty!(opt::MOIOptimizer)::Nothing
     opt.sense = MOI.FEASIBILITY_SENSE
     opt.obj_constant = 0.0
     opt.has_objective = false
+    opt.has_basis = false
     opt.has_solved = false
+    opt.scale_checked = false
+    opt.basis_cache.matrix = nothing
+    opt.basis_cache.signature = UInt64(0)
+    empty!(opt.basis_cache.history)
     opt.solve_time = 0.0
     opt.name = ""
     empty!(opt.col_bound_flags)
@@ -148,7 +164,9 @@ function MOI.supports(
     return attr.name == "presolve" ||
            attr.name == "max_iterations" ||
            attr.name == "algorithm" ||
-           attr.name == "perturbation"
+           attr.name == "perturbation" ||
+           attr.name == "use_basis_cache" ||
+           attr.name == "defer_warm_perturbation"
 end
 
 # ==============================================================================
@@ -183,6 +201,10 @@ function MOI.get(opt::MOIOptimizer, attr::MOI.RawOptimizerAttribute)
         return opt.algorithm
     elseif attr.name == "perturbation"
         return opt.perturbation
+    elseif attr.name == "use_basis_cache"
+        return opt.use_basis_cache
+    elseif attr.name == "defer_warm_perturbation"
+        return opt.defer_warm_perturbation
     end
     throw(MOI.UnsupportedAttribute(attr))
 end
@@ -211,6 +233,19 @@ function MOI.set(opt::MOIOptimizer, attr::MOI.RawOptimizerAttribute, val)::Nothi
         (val isa Integer && !(val isa Bool)) || throw(MOI.SetAttributeNotAllowed(attr, "Expected Integer for \"perturbation\"."))
         opt.perturbation = Int(val)
         opt.inner.perturbation = opt.perturbation
+        return nothing
+    elseif attr.name == "use_basis_cache"
+        val isa Bool || throw(MOI.SetAttributeNotAllowed(attr, "Expected Bool for \"use_basis_cache\"."))
+        opt.use_basis_cache = val
+        if !val
+            opt.basis_cache.matrix = nothing
+            opt.basis_cache.signature = UInt64(0)
+            empty!(opt.basis_cache.history)
+        end
+        return nothing
+    elseif attr.name == "defer_warm_perturbation"
+        val isa Bool || throw(MOI.SetAttributeNotAllowed(attr, "Expected Bool for \"defer_warm_perturbation\"."))
+        opt.defer_warm_perturbation = val
         return nothing
     end
     throw(MOI.UnsupportedAttribute(attr))
@@ -566,6 +601,222 @@ function MOI.copy_to(dest::MOIOptimizer, src::MOI.ModelLike)::MOI.Utilities.Inde
 end
 
 # ==============================================================================
+# In-place modifications (preserve basis for warm-start reoptimize!)
+# ==============================================================================
+
+function MOI.set(
+    opt::MOIOptimizer,
+    ::MOI.ConstraintSet,
+    ci::MOI.ConstraintIndex{MOI.VariableIndex,S},
+    set::S,
+)::Nothing where {S<:_SCALAR_SETS}
+    MOI.throw_if_not_valid(opt, ci)
+    col = ci.value
+    m = opt.inner
+    flag = _set_flag(S)
+    other = opt.col_bound_flags[col] & ~flag
+    if S === MOI.LessThan{Float64}
+        if (other & (_BOUND_EQ | _BOUND_IV)) != UInt8(0)
+            throw(MOI.SetAttributeNotAllowed(MOI.ConstraintSet(), "Overlapping upper bound constraint on variable $col."))
+        end
+        m.col_upper[col] = _to_clp_hi(Float64(set.upper))
+    elseif S === MOI.GreaterThan{Float64}
+        if (other & (_BOUND_EQ | _BOUND_IV)) != UInt8(0)
+            throw(MOI.SetAttributeNotAllowed(MOI.ConstraintSet(), "Overlapping lower bound constraint on variable $col."))
+        end
+        m.col_lower[col] = _to_clp_lo(Float64(set.lower))
+    elseif S === MOI.EqualTo{Float64}
+        if other != UInt8(0)
+            throw(MOI.SetAttributeNotAllowed(MOI.ConstraintSet(), "Overlapping bound constraint on variable $col."))
+        end
+        val = Float64(set.value)
+        JClp.set_col_bounds!(m, col, _to_clp_lo(val), _to_clp_hi(val))
+    else # MOI.Interval{Float64}
+        if other != UInt8(0)
+            throw(MOI.SetAttributeNotAllowed(MOI.ConstraintSet(), "Overlapping bound constraint on variable $col."))
+        end
+        JClp.set_col_bounds!(m, col, _to_clp_lo(Float64(set.lower)), _to_clp_hi(Float64(set.upper)))
+    end
+    opt.has_solved = false
+    return nothing
+end
+
+function MOI.set(
+    opt::MOIOptimizer,
+    ::MOI.ConstraintSet,
+    ci::MOI.ConstraintIndex{MOI.ScalarAffineFunction{Float64},S},
+    set::S,
+)::Nothing where {S<:_SCALAR_SETS}
+    MOI.throw_if_not_valid(opt, ci)
+    row = ci.value
+    c_f = opt.row_constants[row]
+    if S === MOI.LessThan{Float64}
+        JClp.set_row_bounds!(opt.inner, row, -_MOI_INF, _to_clp_hi(Float64(set.upper) - c_f))
+    elseif S === MOI.GreaterThan{Float64}
+        JClp.set_row_bounds!(opt.inner, row, _to_clp_lo(Float64(set.lower) - c_f), _MOI_INF)
+    elseif S === MOI.EqualTo{Float64}
+        rhs = Float64(set.value) - c_f
+        JClp.set_row_bounds!(opt.inner, row, rhs, rhs)
+    else # MOI.Interval{Float64}
+        JClp.set_row_bounds!(opt.inner, row, _to_clp_lo(Float64(set.lower) - c_f), _to_clp_hi(Float64(set.upper) - c_f))
+    end
+    opt.has_solved = false
+    return nothing
+end
+
+function MOI.modify(
+    opt::MOIOptimizer,
+    ci::MOI.ConstraintIndex{MOI.ScalarAffineFunction{Float64},S},
+    change::MOI.ScalarConstantChange{Float64},
+)::Nothing where {S<:_SCALAR_SETS}
+    MOI.throw_if_not_valid(opt, ci)
+    row = ci.value
+    m = opt.inner
+    old_c = opt.row_constants[row]
+    new_c = Float64(change.new_constant)
+    delta = new_c - old_c
+    if S === MOI.LessThan{Float64}
+        if m.row_upper[row] < _MOI_INF
+            m.row_upper[row] = _to_clp_hi(m.row_upper[row] - delta)
+        end
+    elseif S === MOI.GreaterThan{Float64}
+        if m.row_lower[row] > -_MOI_INF
+            m.row_lower[row] = _to_clp_lo(m.row_lower[row] - delta)
+        end
+    elseif S === MOI.EqualTo{Float64}
+        rhs = m.row_lower[row] - delta
+        m.row_lower[row] = rhs
+        m.row_upper[row] = rhs
+    else # MOI.Interval{Float64}
+        if m.row_lower[row] > -_MOI_INF
+            m.row_lower[row] = _to_clp_lo(m.row_lower[row] - delta)
+        end
+        if m.row_upper[row] < _MOI_INF
+            m.row_upper[row] = _to_clp_hi(m.row_upper[row] - delta)
+        end
+    end
+    opt.row_constants[row] = new_c
+    opt.has_solved = false
+    return nothing
+end
+
+function MOI.modify(
+    opt::MOIOptimizer,
+    ci::MOI.ConstraintIndex{MOI.ScalarAffineFunction{Float64},S},
+    change::MOI.ScalarCoefficientChange{Float64},
+)::Nothing where {S<:_SCALAR_SETS}
+    MOI.throw_if_not_valid(opt, ci)
+    MOI.throw_if_not_valid(opt, change.variable)
+    row = Int32(ci.value)
+    col = change.variable.value
+    new_val = Float64(change.new_coefficient)
+    m = opt.inner
+    found = false
+    @inbounds for k in Int(m.mat_starts[col]):(Int(m.mat_starts[col + 1]) - 1)
+        if m.mat_indices[k] == row
+            m.mat_elements[k] = new_val
+            if m.has_scale && !isempty(m.row_scale)
+                m.scaled_elements[k] = new_val * m.row_scale[row] * m.col_scale[col]
+            end
+            found = true
+            break
+        end
+    end
+    if !found
+        throw(MOI.ModifyConstraintNotAllowed(ci, change, "Coefficient not in sparsity pattern."))
+    end
+    m.has_row_copy = false
+    m.fact_hash = UInt64(0)
+    opt.has_solved = false
+    return nothing
+end
+
+function MOI.set(opt::MOIOptimizer, ::MOI.ObjectiveSense, sense::MOI.OptimizationSense)::Nothing
+    opt.sense = sense
+    opt.inner.obj_sense = sense == MOI.MAX_SENSE ? -1.0 : 1.0
+    if sense == MOI.FEASIBILITY_SENSE
+        fill!(opt.inner.objective, 0.0)
+        opt.obj_constant = 0.0
+        opt.inner.obj_offset = 0.0
+        opt.has_objective = false
+    end
+    opt.has_solved = false
+    return nothing
+end
+
+function MOI.set(
+    opt::MOIOptimizer,
+    ::MOI.ObjectiveFunction{MOI.VariableIndex},
+    v::MOI.VariableIndex,
+)::Nothing
+    MOI.throw_if_not_valid(opt, v)
+    fill!(opt.inner.objective, 0.0)
+    if opt.sense != MOI.FEASIBILITY_SENSE
+        opt.inner.objective[v.value] = 1.0
+        opt.has_objective = true
+    else
+        opt.has_objective = false
+    end
+    opt.obj_constant = 0.0
+    opt.inner.obj_offset = 0.0
+    opt.has_solved = false
+    return nothing
+end
+
+function MOI.set(
+    opt::MOIOptimizer,
+    ::MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}},
+    f::MOI.ScalarAffineFunction{Float64},
+)::Nothing
+    m = opt.inner
+    for term in f.terms
+        MOI.throw_if_not_valid(opt, term.variable)
+    end
+    fill!(m.objective, 0.0)
+    if opt.sense != MOI.FEASIBILITY_SENSE
+        for term in f.terms
+            m.objective[term.variable.value] += Float64(term.coefficient)
+        end
+        opt.obj_constant = Float64(f.constant)
+        m.obj_offset = -opt.obj_constant
+        opt.has_objective = true
+    else
+        opt.obj_constant = 0.0
+        m.obj_offset = 0.0
+        opt.has_objective = false
+    end
+    opt.has_solved = false
+    return nothing
+end
+
+function MOI.modify(
+    opt::MOIOptimizer,
+    ::MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}},
+    change::MOI.ScalarCoefficientChange{Float64},
+)::Nothing
+    MOI.throw_if_not_valid(opt, change.variable)
+    if opt.sense != MOI.FEASIBILITY_SENSE
+        JClp.set_obj_coeff!(opt.inner, change.variable.value, Float64(change.new_coefficient))
+    end
+    opt.has_solved = false
+    return nothing
+end
+
+function MOI.modify(
+    opt::MOIOptimizer,
+    ::MOI.ObjectiveFunction{MOI.ScalarAffineFunction{Float64}},
+    change::MOI.ScalarConstantChange{Float64},
+)::Nothing
+    if opt.sense != MOI.FEASIBILITY_SENSE
+        c = Float64(change.new_constant)
+        opt.obj_constant = c
+        opt.inner.obj_offset = -c
+    end
+    opt.has_solved = false
+    return nothing
+end
+
+# ==============================================================================
 # Solve
 # ==============================================================================
 
@@ -574,16 +825,52 @@ function MOI.optimize!(opt::MOIOptimizer)::Nothing
     m = opt.inner
     m.max_iterations = opt.max_iterations
     m.perturbation = opt.perturbation
-    if opt.algorithm == "initial"
-        JClp.initial_solve!(m; do_presolve = opt.presolve, max_iterations = opt.max_iterations)
-    elseif opt.algorithm == "dual"
-        if opt.presolve && m.nrows > 0 && m.ncols > 0
+    if opt.algorithm == "initial" || opt.algorithm == "dual"
+        cold_presolve = opt.presolve && m.nrows > 0 && m.ncols > 0
+        if opt.has_basis
+            if !m.has_scale && !opt.scale_checked && m.scaling_flag != 0
+                JClp.scale_model!(m; mode = m.scaling_flag)
+                m.has_row_copy = false
+                opt.scale_checked = true
+            end
+            JClp.reoptimize!(
+                m;
+                warm_start = true,
+                cold_presolve = cold_presolve,
+                defer_warm_perturbation = opt.defer_warm_perturbation,
+                basis_cache = opt.use_basis_cache ? opt.basis_cache : nothing,
+                max_iterations = opt.max_iterations,
+            )
+        elseif opt.use_basis_cache
+            if cold_presolve && !m.has_scale && !opt.scale_checked && m.scaling_flag != 0
+                JClp.scale_model!(m; mode = m.scaling_flag)
+                m.has_row_copy = false
+                opt.scale_checked = true
+            end
+            JClp.reoptimize!(
+                m;
+                warm_start = false,
+                cold_presolve = cold_presolve,
+                defer_warm_perturbation = opt.defer_warm_perturbation,
+                basis_cache = opt.basis_cache,
+                max_iterations = opt.max_iterations,
+            )
+        elseif cold_presolve
             JClp.initial_solve!(m; do_presolve = true, max_iterations = opt.max_iterations)
+        elseif opt.algorithm == "initial"
+            JClp.initial_solve!(m; do_presolve = false, max_iterations = opt.max_iterations)
         else
             JClp.dual!(m; max_iterations = opt.max_iterations)
         end
     elseif opt.algorithm == "primal"
-        if opt.presolve && m.nrows > 0 && m.ncols > 0
+        if opt.has_basis
+            if !m.has_scale && !opt.scale_checked && m.scaling_flag != 0
+                JClp.scale_model!(m; mode = m.scaling_flag)
+                m.has_row_copy = false
+                opt.scale_checked = true
+            end
+            JClp.primal!(m; warm_start = true, max_iterations = opt.max_iterations)
+        elseif opt.presolve && m.nrows > 0 && m.ncols > 0
             ps = JClp.presolve(m)
             if ps.status != 0
                 m.problem_status = ps.status
@@ -599,6 +886,7 @@ function MOI.optimize!(opt::MOIOptimizer)::Nothing
         throw(ArgumentError("Unsupported algorithm \"$(opt.algorithm)\"."))
     end
     opt.solve_time = (time_ns() - t0) * 1.0e-9
+    opt.has_basis = m.problem_status != JClp.CLP_STATUS_ERROR
     opt.has_solved = true
     return nothing
 end

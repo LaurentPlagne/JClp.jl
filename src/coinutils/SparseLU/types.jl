@@ -303,6 +303,12 @@ function allocate_areas!(
     _ensure_len!(lu.element_l, len_area_l + 4)
     _ensure_len!(lu.index_row_l, len_area_l + 4)
     _ensure_len!(lu.start_col_l, nrows + 2)
+    if nrows > 300
+        _ensure_len!(lu.start_row_l, nrows + 1)
+        row_l_alloc = max(lu.len_area_l, max_l_in) + 2
+        _ensure_len!(lu.element_row_l, row_l_alloc)
+        _ensure_len!(lu.index_col_l, row_l_alloc)
+    end
 
     _ensure_len!(lu.start_col_r, lu.max_pivots + 2)
 
@@ -404,51 +410,358 @@ end
 # Stores L (unit diagonal) and U in-place in column-major `a` (n x n) with 1-based pivot indices `ipiv`.
 # 100% portable (macOS/Linux/Windows), zero external library dependency, thread-safe under 48+ threads,
 # and zero heap allocations.
-@inline function lu_lapack_dgetrf!(a::Vector{Float64}, n::Int, ipiv::Vector{Int32})::Int
-    info = 0
-    @inbounds for j in 1:n
-        col_j = (j - 1) * n
-        # Find pivot row p in j:n maximizing |a[p, j]|
-        p = j
-        max_v = abs(a[col_j + j])
-        for i in (j + 1):n
-            v = abs(a[col_j + i])
-            if v > max_v
-                max_v = v
-                p = i
+const _LU_DGETRF_BLOCK_CROSSOVER = 40
+const _LU_DGETRF_NB = 32
+const _LU_DGETRF_MC = 128
+const _LU_DGETRF_NC = 64
+
+# Apply sequential row interchanges j in j1:j2 (from ipiv) to column range c1:c2,
+# processed in 4-column strips so active columns stay hot in L1 cache.
+@inline function _lu_dlaswp!(
+    a::Vector{Float64},
+    n::Int,
+    c1::Int,
+    c2::Int,
+    j1::Int,
+    j2::Int,
+    ipiv::Vector{Int32},
+)::Nothing
+    c1 > c2 && return nothing
+    c0 = c1
+    @inbounds while c0 + 3 <= c2
+        k0 = (c0 - 1) * n
+        k1 = k0 + n
+        k2 = k1 + n
+        k3 = k2 + n
+        for j in j1:j2
+            p = Int(ipiv[j])
+            if p != j
+                t0 = a[k0 + j]; a[k0 + j] = a[k0 + p]; a[k0 + p] = t0
+                t1 = a[k1 + j]; a[k1 + j] = a[k1 + p]; a[k1 + p] = t1
+                t2 = a[k2 + j]; a[k2 + j] = a[k2 + p]; a[k2 + p] = t2
+                t3 = a[k3 + j]; a[k3 + j] = a[k3 + p]; a[k3 + p] = t3
             end
         end
-        ipiv[j] = Int32(p)
-        piv = a[col_j + p]
-        if piv == 0.0
-            if info == 0
-                info = j
-            end
-            continue
-        end
-        # Swap rows j and p across all columns 1:n (matches LAPACK dgetrf row swaps)
-        if p != j
-            for k in 1:n
-                ck = (k - 1) * n
-                tmp = a[ck + j]
-                a[ck + j] = a[ck + p]
-                a[ck + p] = tmp
+        c0 += 4
+    end
+    @inbounds while c0 <= c2
+        k0 = (c0 - 1) * n
+        for j in j1:j2
+            p = Int(ipiv[j])
+            if p != j
+                t0 = a[k0 + j]; a[k0 + j] = a[k0 + p]; a[k0 + p] = t0
             end
         end
-        # Scale column j below diagonal by 1 / piv
-        inv_piv = 1.0 / piv
-        @simd for i in (j + 1):n
-            a[col_j + i] *= inv_piv
-        end
-        # Rank-1 trailing submatrix update: A[j+1:n, k] -= A[j+1:n, j] * A[j, k]
-        for k in (j + 1):n
-            col_k = (k - 1) * n
-            ajk = a[col_k + j]
-            if ajk != 0.0
-                @simd for i in (j + 1):n
-                    a[col_k + i] = _lu_fmsub(a[col_j + i], ajk, a[col_k + i])
+        c0 += 1
+    end
+    return nothing
+end
+
+# 4-way column-unrolled unit lower triangular solve: L11 * U12 = B12
+# where L11 = A[jb:jend, jb:jend] (unit diagonal) and U12 = A[jb:jend, c1:n].
+@inline function _lu_dtrsm_unit_lower!(
+    a::Vector{Float64},
+    n::Int,
+    jb::Int,
+    jend::Int,
+    c1::Int,
+)::Nothing
+    c1 > n && return nothing
+    c0 = c1
+    @inbounds while c0 + 3 <= n
+        k0 = (c0 - 1) * n
+        k1 = k0 + n
+        k2 = k1 + n
+        k3 = k2 + n
+        for i in jb:(jend - 1)
+            u0 = a[k0 + i]
+            u1 = a[k1 + i]
+            u2 = a[k2 + i]
+            u3 = a[k3 + i]
+            if u0 != 0.0 || u1 != 0.0 || u2 != 0.0 || u3 != 0.0
+                col_i = (i - 1) * n
+                @simd for r in (i + 1):jend
+                    lir = a[col_i + r]
+                    a[k0 + r] = _lu_fmsub(lir, u0, a[k0 + r])
+                    a[k1 + r] = _lu_fmsub(lir, u1, a[k1 + r])
+                    a[k2 + r] = _lu_fmsub(lir, u2, a[k2 + r])
+                    a[k3 + r] = _lu_fmsub(lir, u3, a[k3 + r])
                 end
             end
+        end
+        c0 += 4
+    end
+    @inbounds while c0 <= n
+        k0 = (c0 - 1) * n
+        for i in jb:(jend - 1)
+            u0 = a[k0 + i]
+            if u0 != 0.0
+                col_i = (i - 1) * n
+                @simd for r in (i + 1):jend
+                    a[k0 + r] = _lu_fmsub(a[col_i + r], u0, a[k0 + r])
+                end
+            end
+        end
+        c0 += 1
+    end
+    return nothing
+end
+
+# Cache-blocked, 8x4 register-tiled update (with 4x4 and 1..3 remainders): A22 -= L21 * U12
+# where L21 = A[jend+1:n, jb:jend], U12 = A[jb:jend, jend+1:n], A22 = A[jend+1:n, jend+1:n].
+# 8x4 uses 32 Float64 accumulators (16 NEON v2f64 regs on arm64) and unrolls p by 2 for ILP.
+@inline function _lu_dgemm_sub!(
+    a::Vector{Float64},
+    n::Int,
+    jb::Int,
+    jend::Int,
+)::Nothing
+    kstart = jend + 1
+    kstart > n && return nothing
+    @inbounds for jc in kstart:_LU_DGETRF_NC:n
+        jc_end = min(jc + _LU_DGETRF_NC - 1, n)
+        for ic in kstart:_LU_DGETRF_MC:n
+            ic_end = min(ic + _LU_DGETRF_MC - 1, n)
+            c0 = jc
+            while c0 + 3 <= jc_end
+                kc0 = (c0 - 1) * n
+                kc1 = kc0 + n
+                kc2 = kc1 + n
+                kc3 = kc2 + n
+                i0 = ic
+                # Main 8x4 register-tiled kernel
+                while i0 + 7 <= ic_end
+                    c00 = 0.0; c10 = 0.0; c20 = 0.0; c30 = 0.0; c40 = 0.0; c50 = 0.0; c60 = 0.0; c70 = 0.0
+                    c01 = 0.0; c11 = 0.0; c21 = 0.0; c31 = 0.0; c41 = 0.0; c51 = 0.0; c61 = 0.0; c71 = 0.0
+                    c02 = 0.0; c12 = 0.0; c22 = 0.0; c32 = 0.0; c42 = 0.0; c52 = 0.0; c62 = 0.0; c72 = 0.0
+                    c03 = 0.0; c13 = 0.0; c23 = 0.0; c33 = 0.0; c43 = 0.0; c53 = 0.0; c63 = 0.0; c73 = 0.0
+                    p = jb
+                    while p + 1 <= jend
+                        cp = (p - 1) * n
+                        l0 = a[cp + i0];     l1 = a[cp + i0 + 1]; l2 = a[cp + i0 + 2]; l3 = a[cp + i0 + 3]
+                        l4 = a[cp + i0 + 4]; l5 = a[cp + i0 + 5]; l6 = a[cp + i0 + 6]; l7 = a[cp + i0 + 7]
+                        u0 = a[kc0 + p]; u1 = a[kc1 + p]; u2 = a[kc2 + p]; u3 = a[kc3 + p]
+                        c00 = muladd(l0, u0, c00); c10 = muladd(l1, u0, c10); c20 = muladd(l2, u0, c20); c30 = muladd(l3, u0, c30)
+                        c40 = muladd(l4, u0, c40); c50 = muladd(l5, u0, c50); c60 = muladd(l6, u0, c60); c70 = muladd(l7, u0, c70)
+                        c01 = muladd(l0, u1, c01); c11 = muladd(l1, u1, c11); c21 = muladd(l2, u1, c21); c31 = muladd(l3, u1, c31)
+                        c41 = muladd(l4, u1, c41); c51 = muladd(l5, u1, c51); c61 = muladd(l6, u1, c61); c71 = muladd(l7, u1, c71)
+                        c02 = muladd(l0, u2, c02); c12 = muladd(l1, u2, c12); c22 = muladd(l2, u2, c22); c32 = muladd(l3, u2, c32)
+                        c42 = muladd(l4, u2, c42); c52 = muladd(l5, u2, c52); c62 = muladd(l6, u2, c62); c72 = muladd(l7, u2, c72)
+                        c03 = muladd(l0, u3, c03); c13 = muladd(l1, u3, c13); c23 = muladd(l2, u3, c23); c33 = muladd(l3, u3, c33)
+                        c43 = muladd(l4, u3, c43); c53 = muladd(l5, u3, c53); c63 = muladd(l6, u3, c63); c73 = muladd(l7, u3, c73)
+                        cp += n
+                        l0 = a[cp + i0];     l1 = a[cp + i0 + 1]; l2 = a[cp + i0 + 2]; l3 = a[cp + i0 + 3]
+                        l4 = a[cp + i0 + 4]; l5 = a[cp + i0 + 5]; l6 = a[cp + i0 + 6]; l7 = a[cp + i0 + 7]
+                        u0 = a[kc0 + p + 1]; u1 = a[kc1 + p + 1]; u2 = a[kc2 + p + 1]; u3 = a[kc3 + p + 1]
+                        c00 = muladd(l0, u0, c00); c10 = muladd(l1, u0, c10); c20 = muladd(l2, u0, c20); c30 = muladd(l3, u0, c30)
+                        c40 = muladd(l4, u0, c40); c50 = muladd(l5, u0, c50); c60 = muladd(l6, u0, c60); c70 = muladd(l7, u0, c70)
+                        c01 = muladd(l0, u1, c01); c11 = muladd(l1, u1, c11); c21 = muladd(l2, u1, c21); c31 = muladd(l3, u1, c31)
+                        c41 = muladd(l4, u1, c41); c51 = muladd(l5, u1, c51); c61 = muladd(l6, u1, c61); c71 = muladd(l7, u1, c71)
+                        c02 = muladd(l0, u2, c02); c12 = muladd(l1, u2, c12); c22 = muladd(l2, u2, c22); c32 = muladd(l3, u2, c32)
+                        c42 = muladd(l4, u2, c42); c52 = muladd(l5, u2, c52); c62 = muladd(l6, u2, c62); c72 = muladd(l7, u2, c72)
+                        c03 = muladd(l0, u3, c03); c13 = muladd(l1, u3, c13); c23 = muladd(l2, u3, c23); c33 = muladd(l3, u3, c33)
+                        c43 = muladd(l4, u3, c43); c53 = muladd(l5, u3, c53); c63 = muladd(l6, u3, c63); c73 = muladd(l7, u3, c73)
+                        p += 2
+                    end
+                    if p <= jend
+                        cp = (p - 1) * n
+                        l0 = a[cp + i0];     l1 = a[cp + i0 + 1]; l2 = a[cp + i0 + 2]; l3 = a[cp + i0 + 3]
+                        l4 = a[cp + i0 + 4]; l5 = a[cp + i0 + 5]; l6 = a[cp + i0 + 6]; l7 = a[cp + i0 + 7]
+                        u0 = a[kc0 + p]; u1 = a[kc1 + p]; u2 = a[kc2 + p]; u3 = a[kc3 + p]
+                        c00 = muladd(l0, u0, c00); c10 = muladd(l1, u0, c10); c20 = muladd(l2, u0, c20); c30 = muladd(l3, u0, c30)
+                        c40 = muladd(l4, u0, c40); c50 = muladd(l5, u0, c50); c60 = muladd(l6, u0, c60); c70 = muladd(l7, u0, c70)
+                        c01 = muladd(l0, u1, c01); c11 = muladd(l1, u1, c11); c21 = muladd(l2, u1, c21); c31 = muladd(l3, u1, c31)
+                        c41 = muladd(l4, u1, c41); c51 = muladd(l5, u1, c51); c61 = muladd(l6, u1, c61); c71 = muladd(l7, u1, c71)
+                        c02 = muladd(l0, u2, c02); c12 = muladd(l1, u2, c12); c22 = muladd(l2, u2, c22); c32 = muladd(l3, u2, c32)
+                        c42 = muladd(l4, u2, c42); c52 = muladd(l5, u2, c52); c62 = muladd(l6, u2, c62); c72 = muladd(l7, u2, c72)
+                        c03 = muladd(l0, u3, c03); c13 = muladd(l1, u3, c13); c23 = muladd(l2, u3, c23); c33 = muladd(l3, u3, c33)
+                        c43 = muladd(l4, u3, c43); c53 = muladd(l5, u3, c53); c63 = muladd(l6, u3, c63); c73 = muladd(l7, u3, c73)
+                    end
+                    a[kc0 + i0]     -= c00; a[kc0 + i0 + 1] -= c10; a[kc0 + i0 + 2] -= c20; a[kc0 + i0 + 3] -= c30
+                    a[kc0 + i0 + 4] -= c40; a[kc0 + i0 + 5] -= c50; a[kc0 + i0 + 6] -= c60; a[kc0 + i0 + 7] -= c70
+                    a[kc1 + i0]     -= c01; a[kc1 + i0 + 1] -= c11; a[kc1 + i0 + 2] -= c21; a[kc1 + i0 + 3] -= c31
+                    a[kc1 + i0 + 4] -= c41; a[kc1 + i0 + 5] -= c51; a[kc1 + i0 + 6] -= c61; a[kc1 + i0 + 7] -= c71
+                    a[kc2 + i0]     -= c02; a[kc2 + i0 + 1] -= c12; a[kc2 + i0 + 2] -= c22; a[kc2 + i0 + 3] -= c32
+                    a[kc2 + i0 + 4] -= c42; a[kc2 + i0 + 5] -= c52; a[kc2 + i0 + 6] -= c62; a[kc2 + i0 + 7] -= c72
+                    a[kc3 + i0]     -= c03; a[kc3 + i0 + 1] -= c13; a[kc3 + i0 + 2] -= c23; a[kc3 + i0 + 3] -= c33
+                    a[kc3 + i0 + 4] -= c43; a[kc3 + i0 + 5] -= c53; a[kc3 + i0 + 6] -= c63; a[kc3 + i0 + 7] -= c73
+                    i0 += 8
+                end
+                # 4x4 row remainder (4..7 rows)
+                if i0 + 3 <= ic_end
+                    c00 = 0.0; c10 = 0.0; c20 = 0.0; c30 = 0.0
+                    c01 = 0.0; c11 = 0.0; c21 = 0.0; c31 = 0.0
+                    c02 = 0.0; c12 = 0.0; c22 = 0.0; c32 = 0.0
+                    c03 = 0.0; c13 = 0.0; c23 = 0.0; c33 = 0.0
+                    @simd for p in jb:jend
+                        col_p = (p - 1) * n
+                        l0 = a[col_p + i0]; l1 = a[col_p + i0 + 1]; l2 = a[col_p + i0 + 2]; l3 = a[col_p + i0 + 3]
+                        u0 = a[kc0 + p]; u1 = a[kc1 + p]; u2 = a[kc2 + p]; u3 = a[kc3 + p]
+                        c00 = muladd(l0, u0, c00); c10 = muladd(l1, u0, c10); c20 = muladd(l2, u0, c20); c30 = muladd(l3, u0, c30)
+                        c01 = muladd(l0, u1, c01); c11 = muladd(l1, u1, c11); c21 = muladd(l2, u1, c21); c31 = muladd(l3, u1, c31)
+                        c02 = muladd(l0, u2, c02); c12 = muladd(l1, u2, c12); c22 = muladd(l2, u2, c22); c32 = muladd(l3, u2, c32)
+                        c03 = muladd(l0, u3, c03); c13 = muladd(l1, u3, c13); c23 = muladd(l2, u3, c23); c33 = muladd(l3, u3, c33)
+                    end
+                    a[kc0 + i0] -= c00; a[kc0 + i0 + 1] -= c10; a[kc0 + i0 + 2] -= c20; a[kc0 + i0 + 3] -= c30
+                    a[kc1 + i0] -= c01; a[kc1 + i0 + 1] -= c11; a[kc1 + i0 + 2] -= c21; a[kc1 + i0 + 3] -= c31
+                    a[kc2 + i0] -= c02; a[kc2 + i0 + 1] -= c12; a[kc2 + i0 + 2] -= c22; a[kc2 + i0 + 3] -= c32
+                    a[kc3 + i0] -= c03; a[kc3 + i0 + 1] -= c13; a[kc3 + i0 + 2] -= c23; a[kc3 + i0 + 3] -= c33
+                    i0 += 4
+                end
+                # Row remainder (1..3 rows) for 4-column strip
+                while i0 <= ic_end
+                    s0 = 0.0; s1 = 0.0; s2 = 0.0; s3 = 0.0
+                    @simd for p in jb:jend
+                        lp = a[(p - 1) * n + i0]
+                        s0 = muladd(lp, a[kc0 + p], s0)
+                        s1 = muladd(lp, a[kc1 + p], s1)
+                        s2 = muladd(lp, a[kc2 + p], s2)
+                        s3 = muladd(lp, a[kc3 + p], s3)
+                    end
+                    a[kc0 + i0] -= s0
+                    a[kc1 + i0] -= s1
+                    a[kc2 + i0] -= s2
+                    a[kc3 + i0] -= s3
+                    i0 += 1
+                end
+                c0 += 4
+            end
+            # Column remainder (1..3 columns)
+            while c0 <= jc_end
+                kc0 = (c0 - 1) * n
+                i0 = ic
+                while i0 + 3 <= ic_end
+                    r0 = 0.0; r1 = 0.0; r2 = 0.0; r3 = 0.0
+                    @simd for p in jb:jend
+                        col_p = (p - 1) * n
+                        u0 = a[kc0 + p]
+                        r0 = muladd(a[col_p + i0],     u0, r0)
+                        r1 = muladd(a[col_p + i0 + 1], u0, r1)
+                        r2 = muladd(a[col_p + i0 + 2], u0, r2)
+                        r3 = muladd(a[col_p + i0 + 3], u0, r3)
+                    end
+                    a[kc0 + i0]     -= r0
+                    a[kc0 + i0 + 1] -= r1
+                    a[kc0 + i0 + 2] -= r2
+                    a[kc0 + i0 + 3] -= r3
+                    i0 += 4
+                end
+                while i0 <= ic_end
+                    r0 = 0.0
+                    @simd for p in jb:jend
+                        r0 = muladd(a[(p - 1) * n + i0], a[kc0 + p], r0)
+                    end
+                    a[kc0 + i0] -= r0
+                    i0 += 1
+                end
+                c0 += 1
+            end
+        end
+    end
+    return nothing
+end
+
+function lu_lapack_dgetrf!(a::Vector{Float64}, n::Int, ipiv::Vector{Int32})::Int
+    info = 0
+    if n <= _LU_DGETRF_BLOCK_CROSSOVER
+        # Fast unblocked path for small matrices (fits in L1 cache)
+        @inbounds for j in 1:n
+            col_j = (j - 1) * n
+            p = j
+            max_v = abs(a[col_j + j])
+            for i in (j + 1):n
+                v = abs(a[col_j + i])
+                if v > max_v
+                    max_v = v
+                    p = i
+                end
+            end
+            ipiv[j] = Int32(p)
+            piv = a[col_j + p]
+            if piv == 0.0
+                if info == 0
+                    info = j
+                end
+                continue
+            end
+            if p != j
+                for k in 1:n
+                    ck = (k - 1) * n
+                    tmp = a[ck + j]
+                    a[ck + j] = a[ck + p]
+                    a[ck + p] = tmp
+                end
+            end
+            inv_piv = 1.0 / piv
+            @simd for i in (j + 1):n
+                a[col_j + i] *= inv_piv
+            end
+            for k in (j + 1):n
+                col_k = (k - 1) * n
+                ajk = a[col_k + j]
+                if ajk != 0.0
+                    @simd for i in (j + 1):n
+                        a[col_k + i] = _lu_fmsub(a[col_j + i], ajk, a[col_k + i])
+                    end
+                end
+            end
+        end
+        return info
+    end
+
+    # Right-looking cache-blocked LU (NB=32, MC=128, NC=64, 4x4 register-tiled dgemm)
+    @inbounds for jb in 1:_LU_DGETRF_NB:n
+        jend = min(jb + _LU_DGETRF_NB - 1, n)
+        # 1. Panel factorization (dgetf2) with row swaps restricted to panel columns jb:jend
+        for j in jb:jend
+            col_j = (j - 1) * n
+            p = j
+            max_v = abs(a[col_j + j])
+            for i in (j + 1):n
+                v = abs(a[col_j + i])
+                if v > max_v
+                    max_v = v
+                    p = i
+                end
+            end
+            ipiv[j] = Int32(p)
+            piv = a[col_j + p]
+            if piv == 0.0
+                if info == 0
+                    info = j
+                end
+                continue
+            end
+            if p != j
+                for k in jb:jend
+                    ck = (k - 1) * n
+                    tmp = a[ck + j]
+                    a[ck + j] = a[ck + p]
+                    a[ck + p] = tmp
+                end
+            end
+            inv_piv = 1.0 / piv
+            @simd for i in (j + 1):n
+                a[col_j + i] *= inv_piv
+            end
+            for k in (j + 1):jend
+                col_k = (k - 1) * n
+                ajk = a[col_k + j]
+                if ajk != 0.0
+                    @simd for i in (j + 1):n
+                        a[col_k + i] = _lu_fmsub(a[col_j + i], ajk, a[col_k + i])
+                    end
+                end
+            end
+        end
+        # 2. Batched dlaswp on off-panel columns 1:(jb-1) and (jend+1):n
+        _lu_dlaswp!(a, n, 1, jb - 1, jb, jend, ipiv)
+        if jend < n
+            _lu_dlaswp!(a, n, jend + 1, n, jb, jend, ipiv)
+            # 3. 4-way unrolled unit-lower triangular solve: U12 = L11 \ U12
+            _lu_dtrsm_unit_lower!(a, n, jb, jend, jend + 1)
+            # 4. Cache-blocked 4x4 register-tiled trailing update: A22 -= L21 * U12
+            _lu_dgemm_sub!(a, n, jb, jend)
         end
     end
     return info
@@ -498,23 +811,55 @@ end
         end
     else
         # Solve (P * L * U)' * x = b  =>  U' * L' * P' * x = b
-        # 1. Forward substitution: U' * y = b
+        # 1. Forward substitution: U' * y = b (8-way accumulator unrolled dot product to hide FMA latency)
         @inbounds for j in 1:n
             col_j = (j - 1) * n
-            s = rhs[base + j]
-            @simd for i in 1:(j - 1)
-                s = _lu_fmsub(a[col_j + i], rhs[base + i], s)
+            s0 = 0.0; s1 = 0.0; s2 = 0.0; s3 = 0.0
+            s4 = 0.0; s5 = 0.0; s6 = 0.0; s7 = 0.0
+            i = 1
+            iend = j - 8
+            while i <= iend
+                s0 = _lu_fmadd(a[col_j + i],     rhs[base + i],     s0)
+                s1 = _lu_fmadd(a[col_j + i + 1], rhs[base + i + 1], s1)
+                s2 = _lu_fmadd(a[col_j + i + 2], rhs[base + i + 2], s2)
+                s3 = _lu_fmadd(a[col_j + i + 3], rhs[base + i + 3], s3)
+                s4 = _lu_fmadd(a[col_j + i + 4], rhs[base + i + 4], s4)
+                s5 = _lu_fmadd(a[col_j + i + 5], rhs[base + i + 5], s5)
+                s6 = _lu_fmadd(a[col_j + i + 6], rhs[base + i + 6], s6)
+                s7 = _lu_fmadd(a[col_j + i + 7], rhs[base + i + 7], s7)
+                i += 8
             end
-            rhs[base + j] = s / a[col_j + j]
+            s_acc = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+            while i < j
+                s_acc = _lu_fmadd(a[col_j + i], rhs[base + i], s_acc)
+                i += 1
+            end
+            rhs[base + j] = (rhs[base + j] - s_acc) / a[col_j + j]
         end
-        # 2. Back substitution: L' * z = y (L has unit diagonal)
+        # 2. Back substitution: L' * z = y (L has unit diagonal, 8-way accumulator unrolled)
         @inbounds for j in n:-1:1
             col_j = (j - 1) * n
-            s = rhs[base + j]
-            @simd for i in (j + 1):n
-                s = _lu_fmsub(a[col_j + i], rhs[base + i], s)
+            s0 = 0.0; s1 = 0.0; s2 = 0.0; s3 = 0.0
+            s4 = 0.0; s5 = 0.0; s6 = 0.0; s7 = 0.0
+            i = j + 1
+            iend = n - 7
+            while i <= iend
+                s0 = _lu_fmadd(a[col_j + i],     rhs[base + i],     s0)
+                s1 = _lu_fmadd(a[col_j + i + 1], rhs[base + i + 1], s1)
+                s2 = _lu_fmadd(a[col_j + i + 2], rhs[base + i + 2], s2)
+                s3 = _lu_fmadd(a[col_j + i + 3], rhs[base + i + 3], s3)
+                s4 = _lu_fmadd(a[col_j + i + 4], rhs[base + i + 4], s4)
+                s5 = _lu_fmadd(a[col_j + i + 5], rhs[base + i + 5], s5)
+                s6 = _lu_fmadd(a[col_j + i + 6], rhs[base + i + 6], s6)
+                s7 = _lu_fmadd(a[col_j + i + 7], rhs[base + i + 7], s7)
+                i += 8
             end
-            rhs[base + j] = s
+            s_acc = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7))
+            while i <= n
+                s_acc = _lu_fmadd(a[col_j + i], rhs[base + i], s_acc)
+                i += 1
+            end
+            rhs[base + j] -= s_acc
         end
         # 3. Reverse row interchanges: x = P * z
         @inbounds for i in n:-1:1
