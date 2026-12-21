@@ -37,19 +37,28 @@
   <line x1="102.0" y1="302.0" x2="102.0" y2="307.0" stroke="#94a3b8" stroke-width="1"/>
   <text x="102.0" y="320.0" text-anchor="middle" class="tick-sha">f332a3a</text>
   <text x="102.0" y="333.0" text-anchor="middle" class="tick-date">2026-12-21</text>
+  <line x1="457.0" y1="302.0" x2="457.0" y2="307.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="457.0" y="320.0" text-anchor="middle" class="tick-sha">2e4aec5</text>
+  <text x="457.0" y="333.0" text-anchor="middle" class="tick-date">2026-12-21</text>
   <line x1="812.0" y1="302.0" x2="812.0" y2="307.0" stroke="#94a3b8" stroke-width="1"/>
-  <text x="812.0" y="320.0" text-anchor="middle" class="tick-sha">2e4aec5</text>
+  <text x="812.0" y="320.0" text-anchor="middle" class="tick-sha">64e427d</text>
   <text x="812.0" y="333.0" text-anchor="middle" class="tick-date">2026-12-21</text>
-  <polyline fill="none" stroke="#059669" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="102.00,175.66 812.00,175.32"/>
+  <polyline fill="none" stroke="#059669" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="102.00,175.66 457.00,175.32"/>
   <rect x="97.62" y="171.29" width="8.75" height="8.75" rx="1.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"><title>macOS Apple Silicon | f332a3a (2026-12-21): 0.73×</title></rect>
-  <rect x="807.62" y="170.94" width="8.75" height="8.75" rx="1.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"><title>macOS Apple Silicon | 2e4aec5 (2026-12-21): 0.74×</title></rect>
-  <text x="806.0" y="165.32" text-anchor="end" fill="#059669" class="val-label">0.74×</text>
-  <circle cx="812.0" cy="155.92" r="5.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"><title>Linux x86_64 | 2e4aec5 (2026-12-21): 0.85×</title></circle>
-  <text x="806.0" y="145.92" text-anchor="end" fill="#2563eb" class="val-label">0.85×</text>
-  <polygon points="812.00,180.05 818.25,186.30 812.00,192.55 805.75,186.30" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"><title>Linux ARM64 | 2e4aec5 (2026-12-21): 0.67×</title></polygon>
-  <text x="806.0" y="132.92" text-anchor="end" fill="#7c3aed" class="val-label">0.67×</text>
-  <polygon points="812.00,151.73 817.75,162.48 806.25,162.48" fill="#d97706" stroke="#ffffff" stroke-width="1.5"><title>Windows x86_64 | 2e4aec5 (2026-12-21): 0.84×</title></polygon>
-  <text x="806.0" y="119.92" text-anchor="end" fill="#d97706" class="val-label">0.84×</text>
+  <rect x="452.62" y="170.94" width="8.75" height="8.75" rx="1.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"><title>macOS Apple Silicon | 2e4aec5 (2026-12-21): 0.74×</title></rect>
+  <text x="451.0" y="165.32" text-anchor="end" fill="#059669" class="val-label">0.74×</text>
+  <polyline fill="none" stroke="#2563eb" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="457.00,155.92 812.00,159.05"/>
+  <circle cx="457.0" cy="155.92" r="5.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"><title>Linux x86_64 | 2e4aec5 (2026-12-21): 0.85×</title></circle>
+  <circle cx="812.0" cy="159.05" r="5.0" fill="#2563eb" stroke="#ffffff" stroke-width="1.5"><title>Linux x86_64 | 64e427d (2026-12-21): 0.83×</title></circle>
+  <text x="806.0" y="149.05" text-anchor="end" fill="#2563eb" class="val-label">0.83×</text>
+  <polyline fill="none" stroke="#7c3aed" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="457.00,186.30 812.00,186.00"/>
+  <polygon points="457.00,180.05 463.25,186.30 457.00,192.55 450.75,186.30" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"><title>Linux ARM64 | 2e4aec5 (2026-12-21): 0.67×</title></polygon>
+  <polygon points="812.00,179.75 818.25,186.00 812.00,192.25 805.75,186.00" fill="#7c3aed" stroke="#ffffff" stroke-width="1.5"><title>Linux ARM64 | 64e427d (2026-12-21): 0.67×</title></polygon>
+  <text x="806.0" y="136.05" text-anchor="end" fill="#7c3aed" class="val-label">0.67×</text>
+  <polyline fill="none" stroke="#d97706" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round" points="457.00,157.73 812.00,158.78"/>
+  <polygon points="457.00,151.73 462.75,162.48 451.25,162.48" fill="#d97706" stroke="#ffffff" stroke-width="1.5"><title>Windows x86_64 | 2e4aec5 (2026-12-21): 0.84×</title></polygon>
+  <polygon points="812.00,152.78 817.75,163.53 806.25,163.53" fill="#d97706" stroke="#ffffff" stroke-width="1.5"><title>Windows x86_64 | 64e427d (2026-12-21): 0.83×</title></polygon>
+  <text x="806.0" y="123.05" text-anchor="end" fill="#d97706" class="val-label">0.83×</text>
   <line x1="70.0" y1="364.0" x2="88.0" y2="364.0" stroke="#059669" stroke-width="2.4"/>
   <rect x="74.62" y="359.62" width="8.75" height="8.75" rx="1.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"><title>macOS Apple Silicon</title></rect>
   <text x="94.0" y="368.0" class="legend-text">macOS Apple Silicon</text>
