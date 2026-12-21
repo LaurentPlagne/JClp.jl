@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 390" width="880" height="390" role="img" aria-label="JClp.jl vs C++ COIN-OR Clp — initial_solve! (Presolve ON)">
+  <style>
+    text { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; }
+    .title { font-size: 16px; font-weight: 700; fill: #0f172a; }
+    .subtitle { font-size: 12px; fill: #475569; }
+    .axis-label { font-size: 11px; fill: #475569; }
+    .tick-label { font-size: 11px; fill: #64748b; }
+    .tick-sha { font-size: 10.5px; font-weight: 600; fill: #334155; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+    .tick-date { font-size: 9.5px; fill: #64748b; }
+    .parity-label { font-size: 10.5px; font-weight: 600; fill: #dc2626; }
+    .faster-label { font-size: 10.5px; font-weight: 600; fill: #047857; }
+    .val-label { font-size: 10.5px; font-weight: 700; }
+    .legend-text { font-size: 11.5px; fill: #1e293b; font-weight: 500; }
+  </style>
+  <rect x="0.5" y="0.5" width="879" height="389" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+  <text x="70.0" y="28" class="title">JClp.jl vs C++ COIN-OR Clp — initial_solve! (Presolve ON)</text>
+  <text x="70.0" y="47" class="subtitle">Total Solve Time Ratio (JClp / Clp) across Commits — Lower is Faster</text>
+  <rect x="70.0" y="78.0" width="774.0" height="224.0" fill="#f8fafc" stroke="#e2e8f0"/>
+  <rect x="70.0" y="129.69" width="774.0" height="172.31" fill="#10b981" fill-opacity="0.08"/>
+  <text x="78.0" y="294.0" class="faster-label">JClp faster (&lt; 1.00×)</text>
+  <line x1="70.0" y1="302.0" x2="844.0" y2="302.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="62.0" y="306.0" text-anchor="end" class="tick-label">0.0×</text>
+  <line x1="70.0" y1="267.54" x2="844.0" y2="267.54" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="62.0" y="271.54" text-anchor="end" class="tick-label">0.2×</text>
+  <line x1="70.0" y1="233.08" x2="844.0" y2="233.08" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="62.0" y="237.08" text-anchor="end" class="tick-label">0.4×</text>
+  <line x1="70.0" y1="198.62" x2="844.0" y2="198.62" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="62.0" y="202.62" text-anchor="end" class="tick-label">0.6×</text>
+  <line x1="70.0" y1="164.15" x2="844.0" y2="164.15" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="62.0" y="168.15" text-anchor="end" class="tick-label">0.8×</text>
+  <text x="62.0" y="133.69" text-anchor="end" class="tick-label">1.0×</text>
+  <line x1="70.0" y1="95.23" x2="844.0" y2="95.23" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="62.0" y="99.23" text-anchor="end" class="tick-label">1.2×</text>
+  <line x1="70.0" y1="129.69" x2="844.0" y2="129.69" stroke="#ef4444" stroke-width="1.8" stroke-dasharray="6,4"/>
+  <text x="838.0" y="123.69" text-anchor="end" class="parity-label">1.00× C++ Clp parity</text>
+  <text x="18" y="190.0" text-anchor="middle" transform="rotate(-90 18 190.0)" class="axis-label">Total Solve Time Ratio (JClp / Clp)</text>
+  <line x1="457.0" y1="302.0" x2="457.0" y2="307.0" stroke="#94a3b8" stroke-width="1"/>
+  <text x="457.0" y="320.0" text-anchor="middle" class="tick-sha">f332a3a</text>
+  <text x="457.0" y="333.0" text-anchor="middle" class="tick-date">2026-12-21</text>
+  <rect x="452.62" y="171.29" width="8.75" height="8.75" rx="1.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"><title>macOS Apple Silicon | f332a3a (2026-12-21): 0.73×</title></rect>
+  <text x="469.0" y="179.66" text-anchor="start" fill="#059669" class="val-label">0.73×</text>
+  <line x1="70.0" y1="364.0" x2="88.0" y2="364.0" stroke="#059669" stroke-width="2.4"/>
+  <rect x="74.62" y="359.62" width="8.75" height="8.75" rx="1.5" fill="#059669" stroke="#ffffff" stroke-width="1.5"><title>macOS Apple Silicon</title></rect>
+  <text x="94.0" y="368.0" class="legend-text">macOS Apple Silicon</text>
+</svg>
