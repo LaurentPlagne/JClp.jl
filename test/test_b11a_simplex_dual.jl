@@ -44,13 +44,22 @@ using Test
         @test spare_idx[1:5] == Int32[6, 7, 1, 2, 4]
         @test spare_val[1:5] ≈ Float64[-2.0, 1.0, 0.8, -0.4, 1e-10]
 
-        alloc0 = @allocated JClp.clp_dual_column0!(
-            row_val, row_idx, 3,
-            col_val, col_idx, 4,
+        # Zero allocation check (inside function to avoid top-level tuple boxing)
+        function _alloc_dc0(
+            row_val, row_idx, col_val, col_idx,
             spare_val, spare_idx,
-            dj, status, solution, lower, upper,
-            ncols, 8, 5, 1e-7, 1e7, 1e-6, 0, 0.0, 0.0, 0,
+            dj, status, solution, lower, upper, ncols,
         )
+            return @allocated JClp.clp_dual_column0!(
+                row_val, row_idx, 3,
+                col_val, col_idx, 4,
+                spare_val, spare_idx,
+                dj, status, solution, lower, upper,
+                ncols, 8, 5, 1e-7, 1e7, 1e-6, 0, 0.0, 0.0, 0,
+            )
+        end
+        _alloc_dc0(row_val, row_idx, col_val, col_idx, spare_val, spare_idx, dj, status, solution, lower, upper, ncols)
+        alloc0 = _alloc_dc0(row_val, row_idx, col_val, col_idx, spare_val, spare_idx, dj, status, solution, lower, upper, ncols)
         @test alloc0 == 0
 
         # Full path: (more_special_options & 8) == 0 with free/superBasic + badFree
@@ -488,7 +497,9 @@ end
         @test ret1 == 1 && ff1 == 5
         ret2, ff2 = JClp.clp_dual_next_super_basic!(dj, st, 6, ff1, 1e-7)
         @test ret2 == 5 && ff2 == 0
-        alloc_nsb = @allocated JClp.clp_dual_next_super_basic!(dj, st, 6, 1, 1e-7)
+        _alloc_nsb(dj, st, ntotal, ff, tol) = @allocated JClp.clp_dual_next_super_basic!(dj, st, ntotal, ff, tol)
+        _alloc_nsb(dj, st, 6, 1, 1e-7)
+        alloc_nsb = _alloc_nsb(dj, st, 6, 1, 1e-7)
         @test alloc_nsb == 0
     end
 
@@ -518,7 +529,9 @@ end
         @test JClp.clp_dual_row_finish!(pivot_var, sol, lo, hi, dj, 3, true) == (3, 0.2, 0.0, 1.0, 1, 1.0e-6)
         @test JClp.clp_dual_row_finish!(pivot_var, sol, lo, hi, dj, 4, true) == (4, 0.8, 0.0, 1.0, -1, 1.0e-6)
 
-        alloc_rf = @allocated JClp.clp_dual_row_finish!(pivot_var, sol, lo, hi, dj, 1, false)
+        _alloc_rf(pv, sol, lo, hi, dj, pr, ac) = @allocated JClp.clp_dual_row_finish!(pv, sol, lo, hi, dj, pr, ac)
+        _alloc_rf(pivot_var, sol, lo, hi, dj, 1, false)
+        alloc_rf = _alloc_rf(pivot_var, sol, lo, hi, dj, 1, false)
         @test alloc_rf == 0
     end
 
@@ -949,10 +962,14 @@ end
         )
         @test seq_in_f == 4 && th_f == 0.0 && al_f == 3.0 && dir_in_f == 1
 
-        alloc_vm = @allocated JClp.clp_dual_check_possible_values_move!(
-            row_val, row_idx, 2, col_val, col_idx, 3,
-            dj, sol, lo, hi, st, ncols, 3, 1e-7, 1e-8,
-        )
+        function _alloc_vm(rv, ri, nr, cv, ci, nc, dj, sol, lo, hi, st, ncols, seq_out, ptol, dtol)
+            return @allocated JClp.clp_dual_check_possible_values_move!(
+                rv, ri, nr, cv, ci, nc,
+                dj, sol, lo, hi, st, ncols, seq_out, ptol, dtol,
+            )
+        end
+        _alloc_vm(row_val, row_idx, 2, col_val, col_idx, 3, dj, sol, lo, hi, st, ncols, 3, 1e-7, 1e-8)
+        alloc_vm = _alloc_vm(row_val, row_idx, 2, col_val, col_idx, 3, dj, sol, lo, hi, st, ncols, 3, 1e-7, 1e-8)
         @test alloc_vm == 0
     end
 
@@ -986,10 +1003,14 @@ end
         )
         @test seq_none == 0 && th_none == 0.0 && al_none == 0.0
 
-        alloc_cu = @allocated JClp.clp_dual_check_possible_cleanup!(
-            row_val, row_idx, 2, col_val, col_idx, 3,
-            dj, sol, lo, hi, st, ncols, 1e-8, 1e-7,
-        )
+        function _alloc_cu(rv, ri, nr, cv, ci, nc, dj, sol, lo, hi, st, ncols, ap, dtol)
+            return @allocated JClp.clp_dual_check_possible_cleanup!(
+                rv, ri, nr, cv, ci, nc,
+                dj, sol, lo, hi, st, ncols, ap, dtol,
+            )
+        end
+        _alloc_cu(row_val, row_idx, 2, col_val, col_idx, 3, dj, sol, lo, hi, st, ncols, 1e-8, 1e-7)
+        alloc_cu = _alloc_cu(row_val, row_idx, 2, col_val, col_idx, 3, dj, sol, lo, hi, st, ncols, 1e-8, 1e-7)
         @test alloc_cu == 0
     end
 end

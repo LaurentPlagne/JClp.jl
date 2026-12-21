@@ -94,7 +94,7 @@ function _build_random_structured_lp(
         if kind == :unbounded && j == 1
             col_lo[j] = 0.0
             col_hi[j] = 1.0e30
-            x_ref[j] = 1.0
+            x_ref[j] = 0.0
         elseif r < 0.10
             v = round(rand(rng) * 4.0 - 1.5, digits=2)
             col_lo[j] = v
@@ -149,7 +149,7 @@ function _build_random_structured_lp(
     row_hi = Vector{Float64}(undef, nrows)
     for i in 1:nrows
         r = rand(rng)
-        b = round(ax_ref[i], digits=4)
+        b = ax_ref[i]
         if r < 0.35
             row_lo[i] = b
             row_hi[i] = b

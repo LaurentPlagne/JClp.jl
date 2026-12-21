@@ -210,7 +210,8 @@ using JClp
         @test alloc_ft == 0
         alpha2 = to_dense(rhs, n)
         piv_r2 = argmax(abs.(alpha2))
-        alloc_rep = @allocated JClp.replace_column!(lu, work, piv_r2, alpha2[piv_r2])
+        _alloc_replace(lu, work, piv_r, val) = @allocated JClp.replace_column!(lu, work, piv_r, val)
+        alloc_rep = _alloc_replace(lu, work, piv_r2, alpha2[piv_r2])
         @test alloc_rep == 0
         B_ord[:, piv_r2] = new_col2
 

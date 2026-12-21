@@ -516,7 +516,8 @@ end
             assert_kkt_optimal(mw; tol = 1e-8)
             JClp.set_row_bounds!(mw, 1, rlo_w[1], rhi_w[1])
             JClp.set_obj_coeff!(mw, 1, obj_w[1])
-            alloc_ws = @allocated JClp.dual!(mw; warm_start = true)
+            _alloc_dual_ws(m) = @allocated JClp.dual!(m; warm_start = true)
+            alloc_ws = _alloc_dual_ws(mw)
             @test alloc_ws == 0
             assert_kkt_optimal(mw; tol = 1e-8)
 
@@ -623,7 +624,8 @@ end
             JClp.set_row_bounds!(mp_ws, 1, 3.0, 3.0)
             @test JClp.dual!(mp_ws; warm_start = true, max_iterations = 5000) == JClp.CLP_STATUS_OPTIMAL
             JClp.set_row_bounds!(mp_ws, 1, rlo_p[1], rhi_p[1])
-            alloc_pen = @allocated JClp.dual!(mp_ws; warm_start = true, max_iterations = 5000)
+            _alloc_dual_ws_pen(m) = @allocated JClp.dual!(m; warm_start = true, max_iterations = 5000)
+            alloc_pen = _alloc_dual_ws_pen(mp_ws)
             @test alloc_pen == 0
             assert_kkt_optimal(mp_ws; tol = 1e-6)
 
