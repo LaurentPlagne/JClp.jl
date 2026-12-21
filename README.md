@@ -98,12 +98,12 @@ Measured head-to-head against C++ COIN-OR Clp (`Clp_jll`, warmed up, excluding M
 |---|---|---|---:|---:|---:|---:|---:|
 | **macOS Apple Silicon** | `initial_solve!` (presolve) | full (91) | **12,962.6** | 17,741.0 | **0.73× (1.37× faster)** | 91 / 91 | 0 B |
 | **macOS Apple Silicon** | `dual!` (no presolve) | full (91) | **18,724.4** | 30,261.5 | **0.62× (1.62× faster)** | 91 / 91 | 0 B |
-| **Linux x86_64** | `initial_solve!` (presolve) | full (91) | **13,317.8** | 15,958.0 | **0.83× (1.20× faster)** | 91 / 91 | 0 B |
-| **Linux x86_64** | `dual!` (no presolve) | full (91) | **17,350.5** | 25,934.2 | **0.67× (1.49× faster)** | 91 / 91 | 0 B |
-| **Linux ARM64** | `initial_solve!` (presolve) | full (91) | **9,554.2** | 14,195.6 | **0.67× (1.49× faster)** | 91 / 91 | 0 B |
-| **Linux ARM64** | `dual!` (no presolve) | full (91) | **13,944.6** | 19,847.5 | **0.70× (1.42× faster)** | 91 / 91 | 0 B |
-| **Windows x86_64** | `initial_solve!` (presolve) | full (91) | **10,773.2** | 12,775.1 | **0.84× (1.19× faster)** | 91 / 91 | 0 B |
-| **Windows x86_64** | `dual!` (no presolve) | full (91) | **13,612.2** | 20,626.7 | **0.66× (1.52× faster)** | 91 / 91 | 0 B |
+| **Linux x86_64** | `initial_solve!` (presolve) | full (91) | **10,340.6** | 12,544.2 | **0.82× (1.21× faster)** | 91 / 91 | 0 B |
+| **Linux x86_64** | `dual!` (no presolve) | full (91) | **13,789.4** | 20,664.0 | **0.67× (1.50× faster)** | 91 / 91 | 0 B |
+| **Linux ARM64** | `initial_solve!` (presolve) | full (91) | **9,396.5** | 13,996.5 | **0.67× (1.49× faster)** | 91 / 91 | 0 B |
+| **Linux ARM64** | `dual!` (no presolve) | full (91) | **13,632.6** | 19,390.6 | **0.70× (1.42× faster)** | 91 / 91 | 0 B |
+| **Windows x86_64** | `initial_solve!` (presolve) | full (91) | **10,110.8** | 12,371.1 | **0.82× (1.22× faster)** | 91 / 91 | 0 B |
+| **Windows x86_64** | `dual!` (no presolve) | full (91) | **13,674.2** | 20,437.8 | **0.67× (1.49× faster)** | 91 / 91 | 0 B |
 
 ### Representative Instances (macOS Apple Silicon, Apple M1 (Virtual), Julia 1.13.5, `initial_solve!`)
 
