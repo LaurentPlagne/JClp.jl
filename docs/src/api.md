@@ -33,6 +33,9 @@ JClp.postsolve!
 ```@docs
 JClp.reoptimize!
 JClp.BasisCache
+JClp.reset_model!
+JClp.reset_cache!
+JClp.set_coefficient!
 JClp.set_col_bounds!
 JClp.set_row_bounds!
 JClp.set_obj_coeff!

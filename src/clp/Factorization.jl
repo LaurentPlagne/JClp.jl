@@ -94,6 +94,66 @@ end
     return nothing
 end
 
+"""
+    clp_fact_reset!(cf::ClpFactorization)
+
+Reset all scalar factorization, timing, tolerance, and hypersparse statistics fields
+in `cf` and `cf.lu` to their fresh post-construction values while retaining all
+pre-allocated buffer capacities (0 bytes allocated).
+"""
+function clp_fact_reset!(cf::ClpFactorization)::Nothing
+    cf.shortest_average = 0.0
+    cf.total_in_r = 0.0
+    cf.total_in_increasing_u = 0.0
+    cf.end_length_u = 0
+    cf.last_number_pivots = 0
+    cf.effective_start_number_u = 0
+    cf.do_statistics = true
+    clp_fact_clear_arrays!(cf)
+    lu = cf.lu
+    lu.pivot_tol = 0.1
+    lu.zero_tol = 1.0e-13
+    lu.relax_check = 1.0
+    lu.slack_value = -1.0
+    lu.area_factor = 0.0
+    lu.dense_threshold = 71
+    lu.max_pivots = 200
+    lu.bias_lu = 2
+    lu.num_trials = 4
+    lu.time_limit = -1.0
+    lu.do_forrest_tomlin = true
+    lu.sparse_threshold = 0
+    lu.sparse_threshold2 = 0
+    lu.has_sparse = false
+    lu.has_row_l = false
+    lu.has_row_r = false
+    lu.collect_statistics = true
+    lu.got_rcopy = false
+    lu.got_ucopy = false
+    lu.got_lcopy = false
+    lu.ngood_u = 0
+    lu.ngood_l = 0
+    lu.nu = 0
+    lu.nl = 0
+    lu.base_l = 0
+    lu.nr = 0
+    lu.len_area_r = 0
+    lu.nslacks = 0
+    lu.last_slack = 0
+    lu.status = -1
+    reset_statistics!(lu)
+    if !isempty(lu.work_area)
+        fill!(lu.work_area, 0.0)
+    end
+    if !isempty(lu.work_flags)
+        fill!(lu.work_flags, UInt32(0))
+    end
+    if !isempty(lu.sparse_mark)
+        fill!(lu.sparse_mark, UInt8(0))
+    end
+    return nothing
+end
+
 @inline function clp_fact_set_default_values!(cf::ClpFactorization)::Nothing
     cf.lu.zero_tol = 1.0e-13
     cf.lu.slack_value = -1.0

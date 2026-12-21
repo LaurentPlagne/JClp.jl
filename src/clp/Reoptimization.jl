@@ -14,9 +14,32 @@ mutable struct BasisCache
     matrix::Union{Nothing,Vector{Float64}}
     signature::UInt64
     history::Vector{_BasisSnapshot}
+    pool::Vector{_BasisSnapshot}
 end
 
-BasisCache() = BasisCache(nothing, UInt64(0), _BasisSnapshot[])
+BasisCache() = BasisCache(nothing, UInt64(0), _BasisSnapshot[], _BasisSnapshot[])
+
+@inline function _recycle_history!(cache::BasisCache)::Nothing
+    history = cache.history
+    pool = cache.pool
+    while !isempty(history)
+        push!(pool, pop!(history))
+    end
+    return nothing
+end
+
+"""
+    reset_cache!(cache::BasisCache) -> BasisCache
+
+Clear active basis snapshots in `cache` while retaining their backing vector
+allocations in an internal pool for zero-allocation reuse across solves.
+"""
+function reset_cache!(cache::BasisCache)::BasisCache
+    _recycle_history!(cache)
+    cache.matrix = nothing
+    cache.signature = UInt64(0)
+    return cache
+end
 
 function _basis_cache_signature(m::ClpSimplexModel, mat_hash::UInt64 = _sm_matrix_hash(m))::UInt64
     h = _sm_hash_mix(mat_hash, UInt64(m.nrows))
@@ -64,26 +87,48 @@ function _select_cached_basis!(m::ClpSimplexModel, cache::BasisCache)
     return nothing
 end
 
-function _remember_basis!(cache::BasisCache, m::ClpSimplexModel)
-    if length(cache.history) == 4
-        slot = popfirst!(cache.history)
-        copyto!(slot.status, m.status)
-        copyto!(slot.columns, m.col_activity)
-        copyto!(slot.rows, m.row_activity)
+function _copy_snapshot!(slot::_BasisSnapshot, m::ClpSimplexModel)::Nothing
+    n_st = length(m.status)
+    n_col = length(m.col_activity)
+    n_row = length(m.row_activity)
+    length(slot.status) == n_st || resize!(slot.status, n_st)
+    length(slot.columns) == n_col || resize!(slot.columns, n_col)
+    length(slot.rows) == n_row || resize!(slot.rows, n_row)
+    copyto!(slot.status, m.status)
+    copyto!(slot.columns, m.col_activity)
+    copyto!(slot.rows, m.row_activity)
+    return nothing
+end
+
+function _remember_basis!(cache::BasisCache, m::ClpSimplexModel)::Nothing
+    history = cache.history
+    if length(history) == 4
+        slot = history[1]
+        @inbounds for i in 1:3
+            history[i] = history[i + 1]
+        end
+        _copy_snapshot!(slot, m)
+        @inbounds history[4] = slot
+    elseif !isempty(cache.pool)
+        slot = pop!(cache.pool)
+        _copy_snapshot!(slot, m)
+        push!(history, slot)
     else
         slot = _BasisSnapshot(copy(m.status), copy(m.col_activity), copy(m.row_activity))
+        push!(history, slot)
     end
-    push!(cache.history, slot)
     return nothing
 end
 
 """
     reoptimize!(m; warm_start, cold_presolve=false, defer_warm_perturbation=false,
-                basis_cache=nothing, max_iterations=m.max_iterations) -> Int
+                basis_cache=nothing, max_iterations=m.max_iterations, crash=false) -> Int
 
 Solve one LP in a sequence. Pass `warm_start=true` to reuse the previous basis.
 `cold_presolve=true` calls `initial_solve!` on a cold start.
 `defer_warm_perturbation=true` delays automatic cost perturbation on warm starts.
+`crash=false` (default) uses `all_slack_basis!` on cold dual solves for parity with
+C++ `Clp_dual`; pass `crash=true` to enable the singleton crash basis.
 With a `BasisCache()`, warm starts can reuse an older basis when its saved primal
 point violates the new bounds less. A cold start, unsuccessful solve, model
 reload, or change of matrix starts a new history.
@@ -95,6 +140,7 @@ function reoptimize!(
     defer_warm_perturbation::Bool = false,
     basis_cache::Union{Nothing,BasisCache} = nothing,
     max_iterations::Int = m.max_iterations,
+    crash::Bool = false,
 )::Int
     mat_hash = UInt64(0)
     if basis_cache !== nothing
@@ -104,7 +150,7 @@ function reoptimize!(
            basis_cache.matrix === m.mat_elements && basis_cache.signature == signature
             _select_cached_basis!(m, basis_cache)
         else
-            empty!(basis_cache.history)
+            _recycle_history!(basis_cache)
         end
         basis_cache.matrix = m.mat_elements
         basis_cache.signature = signature
@@ -117,7 +163,7 @@ function reoptimize!(
         if !warm_start && cold_presolve && _sm_bounds_feasible(m)
             initial_solve!(m; max_iterations)
         else
-            dual!(m; warm_start, max_iterations, defer_warm_perturbation,
+            dual!(m; warm_start, max_iterations, defer_warm_perturbation, crash,
                   mat_hash = warm_start ? mat_hash : UInt64(0))
         end
     finally
@@ -133,7 +179,7 @@ function reoptimize!(
             end
             _remember_basis!(basis_cache, m)
         else
-            empty!(basis_cache.history)
+            _recycle_history!(basis_cache)
         end
     end
     return status

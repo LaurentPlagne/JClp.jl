@@ -51,6 +51,109 @@ function set_obj_coeff!(m::ClpSimplexModel, j::Int, c::Float64)::Nothing
 end
 
 """
+    set_coefficient!(m::ClpSimplexModel, row::Integer, col::Integer, val::Real) -> ClpSimplexModel
+
+Modify constraint matrix coefficient `(row, col)` (1-based) to `val`, matching Clp's
+`modifyCoefficient` with `keepZero=true`.
+
+- If `(row, col)` already exists in CSC column `col`, updates `mat_elements` (and
+  `scaled_elements` and CSR `rc_elements` when active) strictly in-place with
+  **0 bytes allocated**, preserving the basis (`m.basis_hash`) while clearing
+  `m.fact_hash` and marking `m.drs_weights_stale = true` (exact no-op if unchanged).
+- If `(row, col)` is absent and `val != 0`, inserts it in sorted row order into
+  column `col` (and `scaled_elements` when valid), invalidating `rc_*`, `fact_hash`,
+  and `basis_hash`, and marking `m.drs_weights_stale = true`.
+"""
+function set_coefficient!(
+    m::ClpSimplexModel,
+    row::Integer,
+    col::Integer,
+    val::Real,
+)::ClpSimplexModel
+    if row < 1 || row > m.nrows || col < 1 || col > m.ncols
+        throw(BoundsError((m.nrows, m.ncols), (row, col)))
+    end
+    r = Int(row)
+    r32 = Int32(r)
+    c = Int(col)
+    c32 = Int32(c)
+    v = Float64(val)
+    @inbounds begin
+        s = Int(m.mat_starts[c])
+        e = s + Int(m.mat_lengths[c]) - 1
+        for k in s:e
+            if m.mat_indices[k] == r32
+                if m.mat_elements[k] == v
+                    return m
+                end
+                m.mat_elements[k] = v
+                sv = v
+                if m.has_scale
+                    if length(m.scaled_elements) >= k && length(m.row_scale) >= r && length(m.col_scale) >= c
+                        sv = v * m.row_scale[r] * m.col_scale[c]
+                        m.scaled_elements[k] = sv
+                    else
+                        m.has_scale = false
+                    end
+                end
+                if m.has_row_copy
+                    if length(m.rc_starts) >= r + 1
+                        found_rc = false
+                        rs = Int(m.rc_starts[r])
+                        re = Int(m.rc_starts[r + 1]) - 1
+                        for p in rs:re
+                            if m.rc_cols[p] == c32
+                                m.rc_elements[p] = sv
+                                found_rc = true
+                                break
+                            end
+                        end
+                        if !found_rc
+                            m.has_row_copy = false
+                        end
+                    else
+                        m.has_row_copy = false
+                    end
+                end
+                m.fact_hash = UInt64(0)
+                m.drs_weights_stale = true
+                return m
+            end
+        end
+    end
+
+    if v == 0.0
+        return m
+    end
+
+    pos = s
+    @inbounds while pos <= e && m.mat_indices[pos] < r32
+        pos += 1
+    end
+    insert!(m.mat_indices, pos, r32)
+    insert!(m.mat_elements, pos, v)
+    @inbounds begin
+        m.mat_lengths[c] += Int32(1)
+        for j in (c + 1):(m.ncols + 1)
+            m.mat_starts[j] += Int32(1)
+        end
+    end
+    if m.has_scale
+        if length(m.scaled_elements) == length(m.mat_elements) - 1 &&
+           length(m.row_scale) >= r && length(m.col_scale) >= c
+            @inbounds insert!(m.scaled_elements, pos, v * m.row_scale[r] * m.col_scale[c])
+        else
+            m.has_scale = false
+        end
+    end
+    m.has_row_copy = false
+    m.fact_hash = UInt64(0)
+    m.basis_hash = UInt64(0)
+    m.drs_weights_stale = true
+    return m
+end
+
+"""
     set_perturbation!(m::ClpSimplexModel, value::Int) -> Int
 
 Set the dual simplex perturbation mode (`50` = automatic on degeneracy, `100` = disabled,
@@ -457,6 +560,9 @@ function dual!(
         return m.problem_status
     end
 
+    if !warm_start
+        _sm_reset_cold_state!(m)
+    end
     m.max_iterations = max_iterations
     m.number_iterations = 0
     m.problem_status = -1
@@ -1144,6 +1250,9 @@ function primal!(
         return dual!(m; max_iterations = max_iterations, warm_start = warm_start, scaling = scaling, mat_hash = mat_hash)
     end
 
+    if !warm_start
+        _sm_reset_cold_state!(m)
+    end
     m.max_iterations = max_iterations
     m.number_iterations = 0
     m.problem_status = -1

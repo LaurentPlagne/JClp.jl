@@ -116,9 +116,7 @@ function MOI.empty!(opt::MOIOptimizer)::Nothing
     opt.has_basis = false
     opt.has_solved = false
     opt.scale_checked = false
-    opt.basis_cache.matrix = nothing
-    opt.basis_cache.signature = UInt64(0)
-    empty!(opt.basis_cache.history)
+    JClp.reset_cache!(opt.basis_cache)
     opt.solve_time = 0.0
     opt.name = ""
     empty!(opt.col_bound_flags)
@@ -238,9 +236,7 @@ function MOI.set(opt::MOIOptimizer, attr::MOI.RawOptimizerAttribute, val)::Nothi
         val isa Bool || throw(MOI.SetAttributeNotAllowed(attr, "Expected Bool for \"use_basis_cache\"."))
         opt.use_basis_cache = val
         if !val
-            opt.basis_cache.matrix = nothing
-            opt.basis_cache.signature = UInt64(0)
-            empty!(opt.basis_cache.history)
+            JClp.reset_cache!(opt.basis_cache)
         end
         return nothing
     elseif attr.name == "defer_warm_perturbation"
@@ -707,17 +703,14 @@ function MOI.modify(
 )::Nothing where {S<:_SCALAR_SETS}
     MOI.throw_if_not_valid(opt, ci)
     MOI.throw_if_not_valid(opt, change.variable)
-    row = Int32(ci.value)
+    row = ci.value
+    row32 = Int32(row)
     col = change.variable.value
     new_val = Float64(change.new_coefficient)
     m = opt.inner
     found = false
-    @inbounds for k in Int(m.mat_starts[col]):(Int(m.mat_starts[col + 1]) - 1)
-        if m.mat_indices[k] == row
-            m.mat_elements[k] = new_val
-            if m.has_scale && !isempty(m.row_scale)
-                m.scaled_elements[k] = new_val * m.row_scale[row] * m.col_scale[col]
-            end
+    @inbounds for k in Int(m.mat_starts[col]):(Int(m.mat_starts[col] + m.mat_lengths[col]) - 1)
+        if m.mat_indices[k] == row32
             found = true
             break
         end
@@ -725,8 +718,7 @@ function MOI.modify(
     if !found
         throw(MOI.ModifyConstraintNotAllowed(ci, change, "Coefficient not in sparsity pattern."))
     end
-    m.has_row_copy = false
-    m.fact_hash = UInt64(0)
+    JClp.set_coefficient!(m, row, col, new_val)
     opt.has_solved = false
     return nothing
 end

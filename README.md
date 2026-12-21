@@ -51,25 +51,35 @@ status = JClp.primal!(m; max_iterations = 200_000)
 
 ## Repeated solves
 
-For a sequence of changes to bounds or objective coefficients on the same model,
-`reoptimize!` accepts the caller's existing warm-start flag. Its three
-experimental options can be enabled independently. With their defaults it calls
-`dual!` with the supplied flag.
+For a sequence of changes to bounds, objective coefficients, or matrix entries on the same model,
+`reoptimize!` accepts the caller's existing warm-start flag, and cold starts (`warm_start=false`) are
+strictly history-independent (`0` bytes allocated on repeat cold or warm solves):
 
 ```julia
-cache = JClp.BasisCache()   # create once per persistent model
-options = (; cold_presolve=true, defer_warm_perturbation=true, basis_cache=cache)
+cache = JClp.BasisCache()   # create once per persistent model (1 per thread)
+options = (; cold_presolve=false, defer_warm_perturbation=true, basis_cache=cache)
 
 status = JClp.reoptimize!(m; warm_start=false, options...)
-# Apply the next point's bounds, RHS and objective coefficients to m.
+
+# In-place 0-byte updates to bounds, RHS, objective, and matrix coefficients:
+JClp.set_col_bounds!(m, 1, 0.0, 10.0)
+JClp.set_row_bounds!(m, 1, -Inf, 6.0)
+JClp.set_obj_coeff!(m, 1, 1.5)
+JClp.set_coefficient!(m, 1, 1, 3.0)   # 0 B in-place if (row, col) exists, or inserts into CSC
+
 status = JClp.reoptimize!(m; warm_start=(status == JClp.CLP_STATUS_OPTIMAL), options...)
+
+# Optional explicit 0-byte scenario reset (preserves pre-allocated capacities):
+JClp.reset_model!(m)
+JClp.reset_cache!(cache)
 ```
 
 | Option | Default | Effect |
 | --- | --- | --- |
 | `cold_presolve` | `false` | Uses `initial_solve!` for cold starts, including restarts after a failed solve. |
 | `defer_warm_perturbation` | `false` | Starts a warm dual solve on the original costs in automatic mode. The existing stall and degeneracy triggers can still perturb later. |
-| `basis_cache` | `nothing` | Remembers four optimal bases across bound, RHS, and objective changes. Scores their saved primal activities against the new bounds and refactorizes if it selects an older basis (`0` bytes allocated on hit and miss). |
+| `basis_cache` | `nothing` | Remembers four optimal bases across bound, RHS, and objective changes. Scores their saved primal activities against the new bounds and refactorizes if it selects an older basis (`0` bytes allocated on hit, miss, and pool reset). |
+| `crash` | `false` | Starts cold unpresolved `dual!` from `all_slack_basis!` (matching C++ `Clp_dual` dual trajectories); pass `crash=true` to use `crash_basis!`. |
 
 For an A/B run, replay the same updates and scenario resets with all options at
 their defaults, then enable one at a time. Record total solve time, the iterations

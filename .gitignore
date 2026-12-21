@@ -13,3 +13,10 @@ tools/parity/parity_runner_clean
 tools/parity/parity_runner_jclp
 benchmark/Manifest.toml
 benchmark/results/
+*.tar.gz
+*.tgz
+*.mps
+/*REPORT*.md
+/*RAPPORT*.md
+checks.json
+.VSCodeCounter/

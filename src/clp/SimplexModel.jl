@@ -433,7 +433,8 @@ end
     build_row_copy!(m::ClpSimplexModel)
 
 Build 1-based CSR row copy (`rc_starts`, `rc_cols`, `rc_elements`) of the active matrix
-(scaled if `m.has_scale`, otherwise unscaled).
+(scaled if `m.has_scale`, otherwise unscaled). Reuses existing CSR buffers and `m.r0_idx`
+scratch storage for zero-allocation repeat calls.
 """
 function build_row_copy!(m::ClpSimplexModel)::Nothing
     nrows = m.nrows
@@ -443,7 +444,18 @@ function build_row_copy!(m::ClpSimplexModel)::Nothing
     elems = _sm_active_elements(m)
     nnz = length(elems)
 
-    rc_starts = zeros(Int32, nrows + 1)
+    length(m.rc_starts) == nrows + 1 || resize!(m.rc_starts, nrows + 1)
+    length(m.rc_cols) == nnz || resize!(m.rc_cols, nnz)
+    length(m.rc_elements) == nnz || resize!(m.rc_elements, nnz)
+    length(m.r0_idx) >= nrows + 1 || resize!(m.r0_idx, nrows + 1)
+    rc_starts = m.rc_starts
+    rc_cols = m.rc_cols
+    rc_elems = m.rc_elements
+    cur = m.r0_idx
+
+    @inbounds for i in 1:(nrows + 1)
+        rc_starts[i] = Int32(0)
+    end
     @inbounds for k in 1:nnz
         rc_starts[Int(indices[k]) + 1] += Int32(1)
     end
@@ -451,13 +463,12 @@ function build_row_copy!(m::ClpSimplexModel)::Nothing
     @inbounds for i in 1:nrows
         cnt = rc_starts[i + 1]
         rc_starts[i] = pos
+        cur[i] = pos
         pos += cnt
     end
     rc_starts[nrows + 1] = pos
+    cur[nrows + 1] = pos
 
-    rc_cols = Vector{Int32}(undef, nnz)
-    rc_elems = Vector{Float64}(undef, nnz)
-    cur = copy(rc_starts)
     @inbounds for j in 1:ncols
         s = Int(starts[j])
         e = Int(starts[j + 1]) - 1
@@ -469,10 +480,10 @@ function build_row_copy!(m::ClpSimplexModel)::Nothing
             cur[ir] = Int32(p + 1)
         end
     end
+    @inbounds for i in 1:(nrows + 1)
+        cur[i] = Int32(0)
+    end
 
-    m.rc_starts = rc_starts
-    m.rc_cols = rc_cols
-    m.rc_elements = rc_elems
     m.has_row_copy = true
     return nothing
 end
@@ -482,7 +493,8 @@ end
 
 Scale the constraint matrix using Clp's equilibrium (`mode == 1`) or geometric (`mode == 3`)
 scaling, populating `row_scale`, `col_scale`, `inv_row_scale`, `inv_col_scale`, and
-`scaled_elements`. Returns `true` if scaling was applied.
+`scaled_elements`. Reuses existing scaling and `m.r0_val`/`m.r1_val` scratch buffers for
+zero-allocation repeat calls. Returns `true` if scaling was applied.
 """
 function scale_model!(m::ClpSimplexModel; mode::Int = m.scaling_flag)::Bool
     nrows = m.nrows
@@ -490,11 +502,6 @@ function scale_model!(m::ClpSimplexModel; mode::Int = m.scaling_flag)::Bool
     m.fact_hash = UInt64(0)
     if mode <= 0 || nrows == 0 || ncols == 0
         m.has_scale = false
-        m.row_scale = Float64[]
-        m.col_scale = Float64[]
-        m.inv_row_scale = Float64[]
-        m.inv_col_scale = Float64[]
-        m.scaled_elements = Float64[]
         return false
     end
 
@@ -511,14 +518,33 @@ function scale_model!(m::ClpSimplexModel; mode::Int = m.scaling_flag)::Bool
         return false
     end
 
-    rs = ones(Float64, nrows)
-    cs = ones(Float64, ncols)
-    row_max = zeros(Float64, nrows)
-    row_min = fill(floatmax(Float64), nrows)
-
     starts = m.mat_starts
     indices = m.mat_indices
     elems = m.mat_elements
+    nnz = length(elems)
+
+    length(m.row_scale) == nrows || resize!(m.row_scale, nrows)
+    length(m.col_scale) == ncols || resize!(m.col_scale, ncols)
+    length(m.inv_row_scale) == nrows || resize!(m.inv_row_scale, nrows)
+    length(m.inv_col_scale) == ncols || resize!(m.inv_col_scale, ncols)
+    length(m.scaled_elements) == nnz || resize!(m.scaled_elements, nnz)
+    length(m.r0_val) >= nrows || resize!(m.r0_val, nrows)
+    length(m.r1_val) >= nrows || resize!(m.r1_val, nrows)
+
+    rs = m.row_scale
+    cs = m.col_scale
+    inv_rs = m.inv_row_scale
+    inv_cs = m.inv_col_scale
+    scaled_el = m.scaled_elements
+    row_max = m.r0_val
+    row_min = m.r1_val
+
+    fill!(rs, 1.0)
+    fill!(cs, 1.0)
+    @inbounds for i in 1:nrows
+        row_max[i] = 0.0
+        row_min[i] = floatmax(Float64)
+    end
 
     if mode == 1
         # Equilibrium scaling (Clp default): normalize rows by max abs, then columns by max abs
@@ -547,8 +573,10 @@ function scale_model!(m::ClpSimplexModel; mode::Int = m.scaling_flag)::Bool
     else
         # Geometric scaling (3 passes of geometric mean + 1 final equilibrium pass, matching Clp)
         for _ in 1:3
-            fill!(row_max, 0.0)
-            fill!(row_min, floatmax(Float64))
+            @inbounds for i in 1:nrows
+                row_max[i] = 0.0
+                row_min[i] = floatmax(Float64)
+            end
             @inbounds for j in 1:ncols
                 cj = cs[j]
                 for k in Int(starts[j]):(Int(starts[j + 1]) - 1)
@@ -588,7 +616,9 @@ function scale_model!(m::ClpSimplexModel; mode::Int = m.scaling_flag)::Bool
             end
         end
         # Final equilibrium pass on rows & cols
-        fill!(row_max, 0.0)
+        @inbounds for i in 1:nrows
+            row_max[i] = 0.0
+        end
         @inbounds for j in 1:ncols
             cj = cs[j]
             for k in Int(starts[j]):(Int(starts[j + 1]) - 1)
@@ -616,12 +646,12 @@ function scale_model!(m::ClpSimplexModel; mode::Int = m.scaling_flag)::Bool
     end
 
     # Clamp extreme scale factors (matching Clp's 1e-20 .. 1e20 safety)
-    inv_rs = Vector{Float64}(undef, nrows)
-    inv_cs = Vector{Float64}(undef, ncols)
     @inbounds for i in 1:nrows
         s = clamp(rs[i], 1.0e-20, 1.0e20)
         rs[i] = s
         inv_rs[i] = 1.0 / s
+        row_max[i] = 0.0
+        row_min[i] = 0.0
     end
     @inbounds for j in 1:ncols
         s = clamp(cs[j], 1.0e-20, 1.0e20)
@@ -629,16 +659,119 @@ function scale_model!(m::ClpSimplexModel; mode::Int = m.scaling_flag)::Bool
         inv_cs[j] = 1.0 / s
     end
 
-    scaled_el = copy(elems)
+    copyto!(scaled_el, 1, elems, 1, nnz)
     clp_mat_really_scale!(starts, m.mat_lengths, indices, scaled_el, ncols, rs, cs)
 
-    m.row_scale = rs
-    m.col_scale = cs
-    m.inv_row_scale = inv_rs
-    m.inv_col_scale = inv_cs
-    m.scaled_elements = scaled_el
     m.has_scale = true
     return true
+end
+
+function _sm_reset_cold_state!(m::ClpSimplexModel)::Nothing
+    m.has_scale = false
+    m.obj_scale = 1.0
+    m.rhs_scale = 1.0
+    m.has_row_copy = false
+    m.rim_active = false
+
+    fill!(m.solution, 0.0)
+    fill!(m.lower, 0.0)
+    fill!(m.upper, 0.0)
+    fill!(m.cost, 0.0)
+    fill!(m.dj, 0.0)
+    fill!(m.status, UInt8(0))
+    fill!(m.col_activity, 0.0)
+    fill!(m.row_activity, 0.0)
+    fill!(m.dual_row_sol, 0.0)
+    fill!(m.reduced_cost, 0.0)
+    fill!(m.dual_work, 0.0)
+
+    fill!(m.nlc_status, UInt8((CLP_NLC_SAME << 4) | CLP_NLC_FEASIBLE))
+    fill!(m.nlc_bound, 0.0)
+    fill!(m.nlc_cost2, 0.0)
+    m.nlc_infeas_weight = m.infeas_cost
+    m.nlc_num_infeas = 0
+    m.nlc_sum_infeas = 0.0
+    m.nlc_change_cost = 0.0
+    m.nlc_avg_theta = 1.0
+
+    fill!(m.r0_val, 0.0); fill!(m.r0_idx, Int32(0))
+    fill!(m.r1_val, 0.0); fill!(m.r1_idx, Int32(0))
+    fill!(m.r2_val, 0.0); fill!(m.r2_idx, Int32(0))
+    fill!(m.r3_val, 0.0); fill!(m.r3_idx, Int32(0))
+    fill!(m.c0_val, 0.0); fill!(m.c0_idx, Int32(0))
+    fill!(m.c1_val, 0.0); fill!(m.c1_idx, Int32(0))
+    fill!(m.marked_buf, UInt8(0))
+    fill!(m.work_col, 0.0)
+    fill!(m.work_row, 0.0)
+    fill!(m.pivot_temp, Int32(0))
+
+    fill!(m.drs_weights, 1.0)
+    fill!(m.drs_infeas_val, 0.0)
+    fill!(m.drs_infeas_idx, Int32(0))
+    m.drs_infeas_nnz = 0
+    m.drs_mode = 3
+    fill!(m.drs_saved_val, 0.0)
+    fill!(m.drs_saved_idx, Int32(0))
+    fill!(m.drs_saved_back, Int32(0))
+
+    fill!(m.pcs_weights, 1.0)
+    fill!(m.pcs_ref, UInt32(0))
+    fill!(m.pcs_infeas_val, 0.0)
+    fill!(m.pcs_infeas_idx, Int32(0))
+    m.pcs_infeas_nnz = 0
+    fill!(m.pcs_alt_val, 0.0)
+    fill!(m.pcs_alt_idx, Int32(0))
+    m.pcs_alt_nnz = 0
+    m.pcs_mode = 3
+    m.pcs_num_switched = 0
+    m.pcs_pivot_seq = 0
+    m.pcs_devex = 1.0
+
+    fill!(m.prog_in, Int32(-1))
+    fill!(m.prog_out, Int32(-1))
+    fill!(m.prog_way, Int8(0))
+    m.prog_bad_times = 0
+
+    m.special_options = 0
+    m.more_special_options = 0
+    m.problem_status = -1
+    m.secondary_status = 0
+    m.number_iterations = 0
+    m.objective_value = 0.0
+    m.sum_primal_infeas = 0.0
+    m.num_primal_infeas = 0
+    m.largest_primal_err = 0.0
+    m.sum_dual_infeas = 0.0
+    m.num_dual_infeas = 0
+    m.largest_dual_err = 0.0
+    m.force_factorization = -1
+    m.last_bad_iter = -1
+    m.last_good_iter = 0
+    m.change_made = 0
+    m.progress_flag = 0
+    m.alpha_accuracy = -1.0
+    m.acceptable_pivot = 1.0e-9
+    m.rng_seed = UInt32(1234567)
+    fill!(m.saved_cost, 0.0)
+    m.fact_hash = UInt64(0)
+    m.basis_hash = UInt64(0)
+    m.drs_weights_stale = false
+
+    clp_fact_reset!(m.cf)
+    return nothing
+end
+
+"""
+    reset_model!(m::ClpSimplexModel) -> ClpSimplexModel
+
+Reset all solver, solution, factorization, steepest-edge, progress, and RNG state
+in `m` to the exact post-`load_problem!` state while keeping problem data, user
+settings, and all pre-allocated buffer capacities intact (0 bytes allocated).
+"""
+function reset_model!(m::ClpSimplexModel)::ClpSimplexModel
+    _sm_reset_cold_state!(m)
+    all_slack_basis!(m)
+    return m
 end
 
 """
