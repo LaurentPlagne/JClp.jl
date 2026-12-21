@@ -4,7 +4,7 @@
 ![Julia](https://img.shields.io/badge/Julia-1.10%2B-9558B2.svg)
 ![License](https://img.shields.io/badge/license-MIT-blue.svg)
 
-**JClp.jl** is a pure-Julia, zero-dependency Linear Programming (LP) solver implementing the Dual and Primal Revised Simplex algorithms, LP Presolve/Postsolve, and Forrest-Tomlin Sparse LU factorization, inspired by [COIN-OR Clp](https://github.com/coin-or/Clp).
+**JClp.jl** is a pure-Julia, zero-dependency Linear Programming (LP) solver implementing the Dual and Primal Revised Simplex algorithms, LP Presolve/Postsolve, and Forrest-Tomlin Sparse LU factorization. It originates from an **LLM-assisted translation and re-engineering** of core components of [COIN-OR Clp](https://github.com/coin-or/Clp) and [CoinUtils](https://github.com/coin-or/CoinUtils), combined with targeted algorithmic and Julia-specific performance adaptations verified against C++ Clp.
 
 ## Highlights
 
@@ -120,6 +120,43 @@ Measured head-to-head against C++ COIN-OR Clp (`Clp_jll`, warmed up, excluding M
 
 See [docs/src/benchmarks.md](docs/src/benchmarks.md) for full Netlib breakdowns, multi-architecture details, and commit-by-commit SVG evolution charts.
 <!-- BENCHMARKS:END -->
+
+## Origin, Design Changes & Differences vs COIN-OR Clp
+
+### 1. LLM-Assisted Translation & Verification Methodology
+`JClp.jl` was built through an **extensive LLM-assisted translation and optimization workflow**:
+- Core simplex, pricing, ratio-test, matrix, and sparse LU modules were ported from C++ COIN-OR Clp / CoinUtils with Clang AST-guided structural mapping (`tools/ast_graph/`).
+- Every translated kernel and subsequent optimization was validated incrementally against C++ Clp using differential unit tests, a universal primal/dual KKT checker (`‖rc - (c - A'y)‖_∞ ≤ 1e-6`), warm-start KKT fuzzing (9,167 tests total), and continuous multi-architecture Netlib CI benchmarks.
+
+### 2. Principal Implementation Changes (C++ → Pure Julia)
+- **0-based (C++) → 1-based idiomatic indexing (Julia):** All row/column indices, CSC/CSR start pointers, pivot vectors, Markowitz LU permutations, Forrest-Tomlin eta records, and sentinels (`-1` → `0`) were converted to native 1-based Julia indexing (no `OffsetArrays` or `-1` runtime shims).
+- **Zero raw pointers, zero FFI, zero runtime dependencies:** C++ pointer arithmetic, `unsafe_load`/`unsafe_store!`, `ccall`, and external `BLAS`/`LAPACK` dependencies were completely eliminated (`[deps]` in `Project.toml` is empty; `MathOptInterface` is a zero-cost `weakdep`).
+- **Allocation-free, `--trim=safe`-compatible hot paths:** Dynamic C++ buffers were replaced by pre-allocated, type-stable flat Julia arrays (`ClpSimplexModel`, `SparseLU`, flat CSR/CSC pools in `_PresolveWork`), achieving strictly `0` bytes allocated per warm-start solve and `0.0 ms` GC in the simplex loop.
+- **User-sense dual sign convention:** `delete_rim!` and `postsolve!` return `dual_row_sol` and `reduced_cost` directly signed according to `obj_sense` (matching C++ Clp's `dualRowSolution()` / `reducedCost()` and satisfying `reduced_cost ≈ objective - A' * dual_row_sol` directly in both `:min` and `:max`).
+
+### 3. Algorithmic Differences Introduced vs COIN-OR Clp
+While `JClp.jl` follows Clp's Revised Simplex and Markowitz/Forrest-Tomlin architecture, several components diverge from upstream C++ Clp:
+- **Pure-Julia cache-blocked dense trailing LU (`SparseLU/types.jl`):** Instead of calling external LAPACK `dgetrf`/`dgetrs` on the dense trailing Markowitz block (`ndense > 40`), `JClp.jl` uses a pure-Julia right-looking L1-blocked LU (`NB = 32`, `MC = 128`, `NC = 64`) with an `8×4` register-tiled micro-kernel and an 8-way unrolled transpose solve (`lu_lapack_dgetrs!('T')`).
+- **Adaptive-bailout hypersparse FTRAN/BTRAN (`SparseLU/factor.jl`, `ftran.jl`, `btran.jl`):** Unlike CoinUtils' `goSparse()` (which uses 8-row byte-bitmask `*_sparsish!` kernels up to 50% density and unbounded DFS), `JClp.jl` activates `go_sparse!` for `nrows ≥ 1000`, bypasses `*_sparsish!` in favor of SIMD-friendly `*_densish!` / `btran_l_by_row!`, and adds a **symbolic-phase Gilbert-Peierls DFS bailout** that aborts DFS early (in `< 0.2 µs`, before mutating `region`) whenever fill-in exceeds tight node/step thresholds, plus dual-column `ftran_two_u_densish!` for large bases.
+- **Zero-allocation block-triangular `crash_basis!` (`SimplexModel.jl`):** Replaces Clp's multi-pass `ClpSimplex::crash()` heuristic with a lightweight $O(\text{nnz})$, 0-byte-allocation equality-row / column-singleton triangular crash enabled on cold `dual!` and `initial_solve!`.
+- **Flat-pool LP Presolve with KKT-checked warm polish (`Presolve.jl`):** Implements a self-contained 10-pass reversible presolve (fixed/empty cols, row/col singletons, forcing/redundant rows with shadow implied bounds, parallel/duplicate rows, sign-definite dual fixing, slack singletons, doubletons, length-2/3 implied-free substitutions, and primal bound tightening `_PS_ACT_BOUND_TIGHTEN` with 1-for-1 dual postsolve swap). After `postsolve!`, `initial_solve!` runs a 0-allocation full KKT residual check (`_ps_kkt_residual`) and triggers a short warm-start dual polish on `m` only if multi-degenerate postsolve leaves a residual `> 1e-6`.
+- **Parametric warm-start & multi-scale degeneracy handling (`Reoptimization.jl`, `DualLoop.jl`, `SimplexSolve.jl`):** Adds `reoptimize!` + 4-slot `BasisCache` (keyed only on matrix structure, so cached bases are reused across simultaneous bound, RHS, and objective changes with `0` bytes allocated), `defer_warm_perturbation`, per-variable mixed-cost perturbation bounds (`max(1e-4, 1e-6 * |c_j|)`), and micro-step objective-progress stall detection (`|\Delta z|`).
+- **In-place MOI warm-start extension (`ext/JClpMOIExt.jl`):** Routes bound, RHS, matrix-coefficient, and objective modifications directly into `reoptimize!` + `BasisCache` without rebuilding CSC via `copy_to`.
+
+### 4. Scope Differences (JClp.jl vs COIN-OR Clp C++)
+
+| Capability | COIN-OR Clp (C++) | `JClp.jl` (Pure Julia) |
+|---|---|---|
+| **Standard LP (`Float64`), Dual & Primal Revised Simplex** | Yes | **Yes** |
+| **Markowitz Sparse LU + Forrest-Tomlin updates** | Yes (with BLAS/LAPACK) | **Yes** (pure Julia, 0 deps) |
+| **LP Presolve / exact primal-dual Postsolve** | Full `CoinPresolve` | **Core 10-pass engine** (omits general dominated/duplicate cols, probing, general aggregation) |
+| **Parametric warm-start (`reoptimize!`, `BasisCache`)** | Manual via `ClpSimplex` | **Built-in 0-alloc API** + MOI in-place updates |
+| **MPS reader (fixed & free format)** | Yes (+ `.lp` reader & MPS/LP writers) | **MPS reader only** (no `.lp` reader or file writers) |
+| **Interior-Point / Barrier (`ClpInterior`, crossover)** | Yes | **Out of scope** (not implemented) |
+| **Quadratic Programming (`ClpQuadraticObjective`)** | Yes | **Out of scope** (LP only) |
+| **Specialized matrix formats (Network, GUB, `±1`, Dynamic)** | Yes | **Out of scope** (general CSC/CSR sparse matrix only) |
+| **Idiot crash & intra-LP multi-threading** | Yes | **Out of scope** (thread-safe across independent models for outer parallelism) |
+| **C API (`Clp_C_Interface`) / `OsiClp` / Cbc MIP integration** | Yes | **Out of scope** (native Julia API + `MathOptInterface`) |
 
 ## Architecture
 
