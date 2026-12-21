@@ -157,7 +157,7 @@ jobs:
       - name: Render benchmark reports
         shell: bash
         run: |
-          julia --project=benchmark -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
+          julia --project=benchmark -e 'using Pkg; Pkg.instantiate()'
           julia --project=benchmark benchmark/render_reports.jl
           if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
             sed -n '/<!-- BENCHMARKS:START -->/,/<!-- BENCHMARKS:END -->/p' README.md >> "$GITHUB_STEP_SUMMARY"
@@ -168,6 +168,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -- benchmark/Project.toml || true
           git add \
             benchmark/history.json \
             docs/src/benchmarks.md \
@@ -179,5 +180,5 @@ jobs:
             exit 0
           fi
           git commit -m "ci(benchmarks): update multi-arch benchmark results and docs [skip ci]"
-          git pull --rebase origin master
+          git pull --rebase --autostash origin master
           git push origin master
