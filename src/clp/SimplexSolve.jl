@@ -14,6 +14,11 @@ const _SM_EMPTY_F64 = Float64[]
 # Warm-start modification helpers (preserve m.status for re-optimization)
 # ==============================================================================
 
+"""
+    set_row_bounds!(m::ClpSimplexModel, i::Int, lo::Float64, hi::Float64)
+
+Update the lower and upper bounds of row `i` in-place while preserving basis status for warm-starting.
+"""
 function set_row_bounds!(m::ClpSimplexModel, i::Int, lo::Float64, hi::Float64)::Nothing
     @inbounds begin
         m.row_lower[i] = lo
@@ -22,6 +27,11 @@ function set_row_bounds!(m::ClpSimplexModel, i::Int, lo::Float64, hi::Float64)::
     return nothing
 end
 
+"""
+    set_col_bounds!(m::ClpSimplexModel, j::Int, lo::Float64, hi::Float64)
+
+Update the lower and upper bounds of column `j` in-place while preserving basis status for warm-starting.
+"""
 function set_col_bounds!(m::ClpSimplexModel, j::Int, lo::Float64, hi::Float64)::Nothing
     @inbounds begin
         m.col_lower[j] = lo
@@ -30,6 +40,11 @@ function set_col_bounds!(m::ClpSimplexModel, j::Int, lo::Float64, hi::Float64)::
     return nothing
 end
 
+"""
+    set_obj_coeff!(m::ClpSimplexModel, j::Int, c::Float64)
+
+Update the objective coefficient of column `j` in-place while preserving basis status for warm-starting.
+"""
 function set_obj_coeff!(m::ClpSimplexModel, j::Int, c::Float64)::Nothing
     @inbounds m.objective[j] = c
     return nothing

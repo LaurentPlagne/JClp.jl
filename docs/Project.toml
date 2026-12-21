@@ -1,5 +1,9 @@
 [deps]
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
+JClp = "42859c3e-f634-4e60-ba07-ac3804ac16e3"
+
+[sources]
+JClp = {path = ".."}
 
 [compat]
-Documenter = "~0.23.4"
+Documenter = "1"

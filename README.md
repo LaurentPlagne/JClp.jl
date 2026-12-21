@@ -77,24 +77,43 @@ reported by each call, status and objective. Include infeasible points and cold
 restarts in the totals. When downstream calculations use dual prices, compare
 their outputs as well.
 
+<!-- BENCHMARKS:START -->
 ## Representative Benchmarks (vs C++ Clp)
 
-Measured head-to-head on Apple Silicon (Julia 1.13.2 vs C++ COIN-OR Clp `-O3 -DNDEBUG`, `initial_solve!` with presolve enabled, warmed up, `0.0 ms` GC, `111/111` optimal models passing `1e-6` KKT):
+Measured head-to-head against C++ COIN-OR Clp (`Clp_jll`, warmed up, excluding MPS I/O; see [full historical charts & multi-architecture report](docs/src/benchmarks.md)):
+
+### Multi-Architecture Summary
+
+| Architecture | Mode | Suite | `JClp.jl` (ms) | C++ Clp (ms) | Ratio (`JClp / Clp`) | KKT Pass | Warm-Start Alloc |
+|---|---|---|---:|---:|---:|---:|---:|
+| **macOS Apple Silicon** | `initial_solve!` (presolve) | fast (16) | **7,874.6** | 10,740.3 | **0.73× (1.36× faster)** | 16 / 16 | 0 B |
+| **macOS Apple Silicon** | `dual!` (no presolve) | fast (16) | **11,722.9** | 19,517.0 | **0.60× (1.67× faster)** | 16 / 16 | 0 B |
+
+### Representative Instances (macOS Apple Silicon, Apple M1 Max, Julia 1.13.2, `initial_solve!`)
 
 | Instance | Size (`m × n`) | `JClp.jl` (ms) | C++ Clp (ms) | Ratio (`JClp / Clp`) | `JClp` Iters |
 |---|---:|---:|---:|---:|---:|
-| `czprob` | 929 × 3,523 | **4.7** | 6.6 | **0.72×** | 379 |
-| `stocfor2` | 2,157 × 2,031 | **10.3** | 12.4 | **0.83×** | 619 |
-| `perold` | 625 × 1,376 | **34.6** | 96.1 | **0.36×** | 1,062 |
-| `25fv47` | 821 × 1,571 | **65.6** | 107.3 | **0.61×** | 1,928 |
-| `degen3` | 1,503 × 1,818 | **70.7** | 99.4 | **0.71×** | 1,513 |
-| `d2q06c` | 2,171 × 5,167 | **399.6** | 576.5 | **0.69×** | 4,777 |
-| `fit2p` | 3,000 × 13,525 | **594.8** | 1,191.4 | **0.50×** | 5,994 |
-| `maros-r7` | 3,136 × 9,408 | **291.7** | 1,475.0 | **0.20×** | 2,423 |
-| `pilot87` | 2,030 × 4,883 | **2,029.6** | 3,408.1 | **0.60×** | 8,342 |
-| `dfl001` | 6,071 × 12,230 | **3,417.0** | 4,346.5 | **0.79×** | 19,884 |
-| **Suite (116 models, `initial_solve!`)** | — | **8,349.1** | 13,853.4 | **0.60× (1.66× faster)** | **88,793** |
-| **Suite (116 models, `dual!` no presolve)** | — | **11,930.0** | 20,643.6 | **0.58× (1.73× faster)** | **104,038** |
+| `czprob` | 929 × 3,523 | **4.6** | 6.3 | **0.73×** | 379 |
+| `stocfor2` | 2,157 × 2,031 | **9.9** | 12.9 | **0.77×** | 619 |
+| `perold` | 625 × 1,376 | **35.2** | 60.9 | **0.58×** | 1,109 |
+| `25fv47` | 821 × 1,571 | **63.6** | 93.6 | **0.68×** | 1,928 |
+| `degen3` | 1,503 × 1,818 | **70.7** | 106.4 | **0.66×** | 1,513 |
+| `d2q06c` | 2,171 × 5,167 | **391.1** | 587.4 | **0.67×** | 4,777 |
+| `fit2p` | 3,000 × 13,525 | **590.5** | 1,073.0 | **0.55×** | 5,994 |
+| `pilot` | 1,441 × 3,652 | **484.6** | 677.3 | **0.72×** | 3,865 |
+| `greenbea` | 2,392 × 5,405 | **173.7** | 123.7 | **1.40×** | 3,864 |
+| `greenbeb` | 2,392 × 5,405 | **239.7** | 215.5 | **1.11×** | 4,554 |
+| `pilot4` | 410 × 1,000 | **25.2** | 22.2 | **1.13×** | 1,110 |
+| `fit1p` | 627 × 1,677 | **15.0** | 18.4 | **0.81×** | 779 |
+| `grow15` | 300 × 645 | **14.6** | 10.6 | **1.37×** | 529 |
+| `maros-r7` | 3,136 × 9,408 | **282.0** | 735.8 | **0.38×** | 2,423 |
+| `pilot87` | 2,030 × 4,883 | **2,038.2** | 2,919.1 | **0.70×** | 8,342 |
+| `dfl001` | 6,071 × 12,230 | **3,436.0** | 4,077.2 | **0.84×** | 19,884 |
+| **Suite (fast, 16 models, `initial_solve!`)** | — | **7,874.6** | 10,740.3 | **0.73× (1.36× faster)** | **61,669** |
+| **Suite (fast, 16 models, `dual!` no presolve)** | — | **11,722.9** | 19,517.0 | **0.60× (1.67× faster)** | **69,964** |
+
+See [docs/src/benchmarks.md](docs/src/benchmarks.md) for full Netlib breakdowns, multi-architecture details, and commit-by-commit SVG evolution charts.
+<!-- BENCHMARKS:END -->
 
 ## Architecture
 
