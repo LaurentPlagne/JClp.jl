@@ -159,6 +159,9 @@ jobs:
         run: |
           julia --project=benchmark -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
           julia --project=benchmark benchmark/render_reports.jl
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            sed -n '/<!-- BENCHMARKS:START -->/,/<!-- BENCHMARKS:END -->/p' README.md >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Commit and push updated benchmark reports
         shell: bash
