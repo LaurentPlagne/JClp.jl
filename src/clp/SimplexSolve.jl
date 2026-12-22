@@ -58,11 +58,15 @@ Modify constraint matrix coefficient `(row, col)` (1-based) to `val`, matching C
 
 - If `(row, col)` already exists in CSC column `col`, updates `mat_elements` (and
   `scaled_elements` and CSR `rc_elements` when active) strictly in-place with
-  **0 bytes allocated**, preserving the basis (`m.basis_hash`) while clearing
-  `m.fact_hash` and marking `m.drs_weights_stale = true` (exact no-op if unchanged).
+  **0 bytes allocated**, preserving `m.basis_hash` and `m.drs_weights_stale`
+  (matching Clp's `Clp_modifyCoefficient`, which retains `ClpDualRowSteepest` weights).
+  If column `col` is nonbasic and `m.fact_hash != 0`, keeps `m.fact_hash` and sets
+  `m.fact_nonbasic_only = true` so `dual!` reuses the existing LU factorization;
+  if column `col` is basic, clears `m.fact_hash` to force refactorization.
 - If `(row, col)` is absent and `val != 0`, inserts it in sorted row order into
-  column `col` (and `scaled_elements` when valid), invalidating `rc_*`, `fact_hash`,
-  and `basis_hash`, and marking `m.drs_weights_stale = true`.
+  column `col` (and `scaled_elements` when valid), invalidating `rc_*` while
+  keeping `m.basis_hash` intact. For a nonbasic column, `m.drs_weights_stale` is
+  left unchanged and `m.fact_nonbasic_only` is set to `true` when `m.fact_hash != 0`.
 """
 function set_coefficient!(
     m::ClpSimplexModel,
@@ -88,12 +92,14 @@ function set_coefficient!(
                 end
                 m.mat_elements[k] = v
                 sv = v
+                scale_invalidated = false
                 if m.has_scale
                     if length(m.scaled_elements) >= k && length(m.row_scale) >= r && length(m.col_scale) >= c
                         sv = v * m.row_scale[r] * m.col_scale[c]
                         m.scaled_elements[k] = sv
                     else
                         m.has_scale = false
+                        scale_invalidated = true
                     end
                 end
                 if m.has_row_copy
@@ -115,8 +121,13 @@ function set_coefficient!(
                         m.has_row_copy = false
                     end
                 end
-                m.fact_hash = UInt64(0)
-                m.drs_weights_stale = true
+                is_basic = c <= length(m.status) && _sb_get_status(m.status[c]) == CLP_STATUS_BASIC
+                if is_basic || scale_invalidated || m.fact_hash == UInt64(0)
+                    m.fact_hash = UInt64(0)
+                    m.fact_nonbasic_only = false
+                else
+                    m.fact_nonbasic_only = true
+                end
                 return m
             end
         end
@@ -138,18 +149,265 @@ function set_coefficient!(
             m.mat_starts[j] += Int32(1)
         end
     end
+    scale_invalidated = false
     if m.has_scale
         if length(m.scaled_elements) == length(m.mat_elements) - 1 &&
            length(m.row_scale) >= r && length(m.col_scale) >= c
             @inbounds insert!(m.scaled_elements, pos, v * m.row_scale[r] * m.col_scale[c])
         else
             m.has_scale = false
+            scale_invalidated = true
         end
     end
     m.has_row_copy = false
-    m.fact_hash = UInt64(0)
-    m.basis_hash = UInt64(0)
-    m.drs_weights_stale = true
+    is_basic = @inbounds (c <= length(m.status) && _sb_get_status(m.status[c]) == CLP_STATUS_BASIC)
+    if is_basic
+        m.fact_hash = UInt64(0)
+        m.fact_nonbasic_only = false
+        m.drs_weights_stale = true
+    elseif scale_invalidated || m.fact_hash == UInt64(0)
+        m.fact_hash = UInt64(0)
+        m.fact_nonbasic_only = false
+    else
+        m.fact_nonbasic_only = true
+    end
+    return m
+end
+
+"""
+    set_row_coefficients!(m::ClpSimplexModel, row::Integer,
+                          cols::AbstractVector{<:Integer},
+                          vals::AbstractVector{<:Real}) -> ClpSimplexModel
+
+Batch-update constraint matrix coefficients `(row, cols[i]) = vals[i]` (1-based) with
+`keepZero=true` semantics.
+
+- When every nonzero update already exists in CSC storage, delegates to `set_coefficient!`
+  in-place with **0 bytes allocated**.
+- When `K >= 2` new nonzeros must be inserted into `row`, performs a single `O(nnz + K)`
+  backward pass expanding `mat_indices`, `mat_elements` (and `scaled_elements` when active)
+  once instead of `K` separate `O(nnz)` shifts.
+- Preserves `m.basis_hash` and reuses `m.fact_hash` (`m.fact_nonbasic_only = true`) when
+  only nonbasic columns are modified.
+"""
+function set_row_coefficients!(
+    m::ClpSimplexModel,
+    row::Integer,
+    cols::AbstractVector{<:Integer},
+    vals::AbstractVector{<:Real},
+)::ClpSimplexModel
+    if row < 1 || row > m.nrows
+        throw(BoundsError((m.nrows, m.ncols), (row, 1)))
+    end
+    n = length(cols)
+    if n != length(vals)
+        throw(DimensionMismatch("cols and vals must have the same length"))
+    end
+    n == 0 && return m
+
+    r = Int(row)
+    r32 = Int32(r)
+    ncols = m.ncols
+    n_new = 0
+    @inbounds for idx in 1:n
+        col = cols[idx]
+        if col < 1 || col > ncols
+            throw(BoundsError((m.nrows, ncols), (row, col)))
+        end
+        c = Int(col)
+        v = Float64(vals[idx])
+        if v != 0.0
+            s = Int(m.mat_starts[c])
+            e = s + Int(m.mat_lengths[c]) - 1
+            found = false
+            for k in s:e
+                if m.mat_indices[k] == r32
+                    found = true
+                    break
+                end
+            end
+            found || (n_new += 1)
+        end
+    end
+
+    if n_new <= 1
+        @inbounds for idx in 1:n
+            set_coefficient!(m, r, cols[idx], vals[idx])
+        end
+        return m
+    end
+
+    length(m.marked_buf) >= ncols || resize!(m.marked_buf, ncols)
+    length(m.work_col) >= ncols || resize!(m.work_col, ncols)
+    marked = m.marked_buf
+    work = m.work_col
+    @inbounds for j in 1:ncols
+        marked[j] = 0x00
+    end
+
+    # Apply existing updates in-place and deduplicate new nonzero insertions per column
+    n_insert = 0
+    @inbounds for idx in 1:n
+        c = Int(cols[idx])
+        v = Float64(vals[idx])
+        s = Int(m.mat_starts[c])
+        e = s + Int(m.mat_lengths[c]) - 1
+        found = false
+        for k in s:e
+            if m.mat_indices[k] == r32
+                found = true
+                break
+            end
+        end
+        if found
+            set_coefficient!(m, r, c, v)
+        elseif marked[c] == 0x00
+            if v != 0.0
+                marked[c] = 0x01
+                work[c] = v
+                n_insert += 1
+            end
+        elseif v == 0.0
+            marked[c] = 0x00
+            work[c] = 0.0
+            n_insert -= 1
+        else
+            work[c] = v
+        end
+    end
+
+    if n_insert == 0
+        return m
+    elseif n_insert == 1
+        @inbounds for idx in 1:n
+            c = Int(cols[idx])
+            if marked[c] == 0x01
+                v = work[c]
+                marked[c] = 0x00
+                work[c] = 0.0
+                set_coefficient!(m, r, c, v)
+                break
+            end
+        end
+        return m
+    end
+
+    old_nnz = length(m.mat_elements)
+    if length(m.mat_starts) < ncols + 1 ||
+       length(m.mat_indices) != old_nnz ||
+       Int(m.mat_starts[ncols + 1]) - 1 != old_nnz
+        @inbounds for j in 1:ncols
+            if marked[j] == 0x01
+                v = work[j]
+                marked[j] = 0x00
+                work[j] = 0.0
+                set_coefficient!(m, r, j, v)
+            end
+        end
+        return m
+    end
+
+    keep_scale = m.has_scale &&
+                 length(m.scaled_elements) == old_nnz &&
+                 length(m.row_scale) >= r &&
+                 length(m.col_scale) >= ncols
+    scale_invalidated = false
+    if m.has_scale && !keep_scale
+        m.has_scale = false
+        scale_invalidated = true
+    end
+
+    new_nnz = old_nnz + n_insert
+    resize!(m.mat_indices, new_nnz)
+    resize!(m.mat_elements, new_nnz)
+    if keep_scale
+        resize!(m.scaled_elements, new_nnz)
+    end
+
+    rs_r = keep_scale ? (@inbounds m.row_scale[r]) : 1.0
+    mat_starts = m.mat_starts
+    mat_lengths = m.mat_lengths
+    mat_indices = m.mat_indices
+    mat_elements = m.mat_elements
+    scaled_elements = m.scaled_elements
+    col_scale = m.col_scale
+    status = m.status
+    n_status = length(status)
+
+    write_pos = new_nnz
+    rem = n_insert
+    any_basic = false
+    @inbounds begin
+        mat_starts[ncols + 1] = Int32(new_nnz + 1)
+        for j in ncols:-1:1
+            old_s = Int(mat_starts[j])
+            old_len = Int(mat_lengths[j])
+            old_e = old_s + old_len - 1
+            if marked[j] == 0x01
+                v = work[j]
+                sv = keep_scale ? (v * rs_r * col_scale[j]) : v
+                marked[j] = 0x00
+                work[j] = 0.0
+                if j <= n_status && _sb_get_status(status[j]) == CLP_STATUS_BASIC
+                    any_basic = true
+                end
+                inserted = false
+                for k in old_e:-1:old_s
+                    ik = mat_indices[k]
+                    if !inserted && ik < r32
+                        mat_indices[write_pos] = r32
+                        mat_elements[write_pos] = v
+                        if keep_scale
+                            scaled_elements[write_pos] = sv
+                        end
+                        write_pos -= 1
+                        inserted = true
+                    end
+                    mat_indices[write_pos] = ik
+                    mat_elements[write_pos] = mat_elements[k]
+                    if keep_scale
+                        scaled_elements[write_pos] = scaled_elements[k]
+                    end
+                    write_pos -= 1
+                end
+                if !inserted
+                    mat_indices[write_pos] = r32
+                    mat_elements[write_pos] = v
+                    if keep_scale
+                        scaled_elements[write_pos] = sv
+                    end
+                    write_pos -= 1
+                end
+                mat_starts[j] = Int32(write_pos + 1)
+                mat_lengths[j] = Int32(old_len + 1)
+                rem -= 1
+            elseif rem > 0
+                for k in old_e:-1:old_s
+                    mat_indices[write_pos] = mat_indices[k]
+                    mat_elements[write_pos] = mat_elements[k]
+                    if keep_scale
+                        scaled_elements[write_pos] = scaled_elements[k]
+                    end
+                    write_pos -= 1
+                end
+                mat_starts[j] = Int32(write_pos + 1)
+            else
+                break
+            end
+        end
+    end
+
+    m.has_row_copy = false
+    if any_basic
+        m.fact_hash = UInt64(0)
+        m.fact_nonbasic_only = false
+        m.drs_weights_stale = true
+    elseif scale_invalidated || m.fact_hash == UInt64(0)
+        m.fact_hash = UInt64(0)
+        m.fact_nonbasic_only = false
+    else
+        m.fact_nonbasic_only = true
+    end
     return m
 end
 
@@ -636,6 +894,10 @@ function dual!(
         fill!(saved_back, Int32(0))
     end
     cur_mat_hash = (!warm_start || mat_hash == UInt64(0)) ? _sm_matrix_hash(m) : mat_hash
+    if warm_start && m.fact_nonbasic_only && m.fact_hash != UInt64(0)
+        m.fact_hash = cur_mat_hash
+        m.fact_nonbasic_only = false
+    end
     can_reuse_cf = warm_start && m.cf.lu.nrows == nrows && m.cf.lu.ncols == nrows &&
                    m.cf.lu.status == 0 && m.cf.lu.npivots < 35 &&
                    !clp_fact_time_to_refactorize!(m.cf) &&

@@ -144,6 +144,7 @@ mutable struct ClpSimplexModel
     fact_hash::UInt64
     basis_hash::UInt64
     drs_weights_stale::Bool
+    fact_nonbasic_only::Bool
 end
 
 function ClpSimplexModel()
@@ -167,7 +168,7 @@ function ClpSimplexModel()
         1.0e-7, 1.0e-7, 1.0e-13, 1.0e10, 1.0e15, typemax(Int32), 0, 0,
         -1, 0, 0, 0.0, 0.0, 0, 0.0, 0.0, 0, 0.0,
         -1, -1, 0, 0, 0, -1.0, 1.0e-9, UInt32(1234567), 50, Float64[],
-        UInt64(0), UInt64(0), false,
+        UInt64(0), UInt64(0), false, false,
     )
 end
 
@@ -406,6 +407,7 @@ function load_problem!(
     m.fact_hash = UInt64(0)
     m.basis_hash = UInt64(0)
     m.drs_weights_stale = false
+    m.fact_nonbasic_only = false
 
     all_slack_basis!(m)
     return m
@@ -500,6 +502,7 @@ function scale_model!(m::ClpSimplexModel; mode::Int = m.scaling_flag)::Bool
     nrows = m.nrows
     ncols = m.ncols
     m.fact_hash = UInt64(0)
+    m.fact_nonbasic_only = false
     if mode <= 0 || nrows == 0 || ncols == 0
         m.has_scale = false
         return false
@@ -756,6 +759,7 @@ function _sm_reset_cold_state!(m::ClpSimplexModel)::Nothing
     m.fact_hash = UInt64(0)
     m.basis_hash = UInt64(0)
     m.drs_weights_stale = false
+    m.fact_nonbasic_only = false
 
     clp_fact_reset!(m.cf)
     return nothing
@@ -1034,6 +1038,31 @@ function crash_basis!(
     return n_piv
 end
 
+@inline function _sm_reopen_bound_status(
+    m::ClpSimplexModel,
+    seq::Int,
+    ncols::Int,
+    lo::Float64,
+    hi::Float64,
+)::UInt8
+    @inbounds begin
+        if seq <= ncols
+            raw_v = m.col_activity[seq]
+            prev_v = isfinite(raw_v) ? (m.has_scale ? raw_v * (m.rhs_scale * m.inv_col_scale[seq]) : raw_v * m.rhs_scale) : 0.0
+        else
+            i = seq - ncols
+            raw_v = m.row_activity[i]
+            prev_v = isfinite(raw_v) ? (m.has_scale ? raw_v * (m.rhs_scale * m.row_scale[i]) : raw_v * m.rhs_scale) : 0.0
+        end
+    end
+    dlo = abs(prev_v - lo)
+    dhi = abs(prev_v - hi)
+    if !isfinite(dlo) || !isfinite(dhi) || dlo == dhi
+        return abs(lo) <= abs(hi) ? CLP_STATUS_AT_LOWER : CLP_STATUS_AT_UPPER
+    end
+    return dlo < dhi ? CLP_STATUS_AT_LOWER : CLP_STATUS_AT_UPPER
+end
+
 """
     create_rim!(m::ClpSimplexModel; init_nlc::Bool = true) -> Bool
 
@@ -1124,7 +1153,7 @@ function create_rim!(m::ClpSimplexModel; init_nlc::Bool = true)::Bool
                 m.status[seq] = _sb_set_status(m.status[seq], CLP_STATUS_IS_FIXED)
             elseif st == CLP_STATUS_IS_FIXED
                 if lo > -1.0e20 && hi < 1.0e20
-                    m.status[seq] = _sb_set_status(m.status[seq], abs(lo) <= abs(hi) ? CLP_STATUS_AT_LOWER : CLP_STATUS_AT_UPPER)
+                    m.status[seq] = _sb_set_status(m.status[seq], _sm_reopen_bound_status(m, seq, ncols, lo, hi))
                 elseif lo > -1.0e20
                     m.status[seq] = _sb_set_status(m.status[seq], CLP_STATUS_AT_LOWER)
                 elseif hi < 1.0e20
@@ -1138,7 +1167,7 @@ function create_rim!(m::ClpSimplexModel; init_nlc::Bool = true)::Bool
                 m.status[seq] = _sb_set_status(m.status[seq], lo > -1.0e20 ? CLP_STATUS_AT_LOWER : CLP_STATUS_IS_FREE)
             elseif (st == CLP_STATUS_IS_FREE || st == CLP_STATUS_SUPER_BASIC) && (lo > -1.0e20 || hi < 1.0e20)
                 if lo > -1.0e20 && hi < 1.0e20
-                    m.status[seq] = _sb_set_status(m.status[seq], abs(lo) <= abs(hi) ? CLP_STATUS_AT_LOWER : CLP_STATUS_AT_UPPER)
+                    m.status[seq] = _sb_set_status(m.status[seq], _sm_reopen_bound_status(m, seq, ncols, lo, hi))
                 else
                     m.status[seq] = _sb_set_status(m.status[seq], lo > -1.0e20 ? CLP_STATUS_AT_LOWER : CLP_STATUS_AT_UPPER)
                 end
@@ -1321,6 +1350,7 @@ function internal_factorize!(m::ClpSimplexModel; mat_hash::UInt64 = UInt64(0))::
         if status == 0
             m.fact_hash = (mat_hash == UInt64(0)) ? _sm_matrix_hash(m) : mat_hash
             m.basis_hash = _sm_basis_hash(m)
+            m.fact_nonbasic_only = false
             return 0
         elseif status == -1
             # Singular basis: demote unpivoted basic variables to bounds and

@@ -2660,6 +2660,7 @@ function initial_solve!(
                 m.fact_hash = UInt64(0)
                 m.basis_hash = UInt64(0)
                 m.drs_weights_stale = true
+                m.fact_nonbasic_only = false
                 st = dual!(m; max_iterations = max_iterations, warm_start = true, scaling = 0, perturbation = 100, crash = false)
                 m.number_iterations += prev2
             end

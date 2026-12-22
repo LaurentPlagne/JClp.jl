@@ -83,6 +83,7 @@ function _select_cached_basis!(m::ClpSimplexModel, cache::BasisCache)
         m.fact_hash = UInt64(0)
         m.basis_hash = UInt64(0)
         m.drs_weights_stale = true
+        m.fact_nonbasic_only = false
     end
     return nothing
 end
@@ -130,8 +131,10 @@ Solve one LP in a sequence. Pass `warm_start=true` to reuse the previous basis.
 `crash=false` (default) uses `all_slack_basis!` on cold dual solves for parity with
 C++ `Clp_dual`; pass `crash=true` to enable the singleton crash basis.
 With a `BasisCache()`, warm starts can reuse an older basis when its saved primal
-point violates the new bounds less. A cold start, unsuccessful solve, model
-reload, or change of matrix starts a new history.
+point violates the new bounds less. History is retained across `CLP_STATUS_PRIMAL_INFEAS`
+warm starts; a cold start, other unsuccessful solve, model reload, or change of matrix
+starts a new history. After a `cold_presolve=true` solve that finishes optimal without
+scaling, `scale_model!` is applied so subsequent warm starts run scaled.
 """
 function reoptimize!(
     m::ClpSimplexModel;
@@ -146,7 +149,9 @@ function reoptimize!(
     if basis_cache !== nothing
         mat_hash = _sm_matrix_hash(m)
         signature = _basis_cache_signature(m, mat_hash)
-        if warm_start && m.problem_status == CLP_STATUS_OPTIMAL &&
+        if warm_start &&
+           (m.problem_status == CLP_STATUS_OPTIMAL || m.problem_status == CLP_STATUS_PRIMAL_INFEAS) &&
+           !isempty(basis_cache.history) &&
            basis_cache.matrix === m.mat_elements && basis_cache.signature == signature
             _select_cached_basis!(m, basis_cache)
         else
@@ -170,15 +175,21 @@ function reoptimize!(
         m.max_iterations = configured_limit
     end
 
+    # Ensure cold_presolve transitions smoothly into scaled warm starts.
+    if !warm_start && cold_presolve && status == CLP_STATUS_OPTIMAL && !m.has_scale && m.scaling_flag > 0
+        scale_model!(m; mode = m.scaling_flag)
+        m.has_row_copy = false
+    end
+
     if basis_cache !== nothing
         if status == CLP_STATUS_OPTIMAL
-            # Cold simplex may have changed the matrix scaling.
+            # Cold simplex or cold_presolve scaling transition may have changed the matrix scaling.
             if !warm_start
                 post_hash = m.fact_hash != UInt64(0) ? m.fact_hash : _sm_matrix_hash(m)
                 basis_cache.signature = _basis_cache_signature(m, post_hash)
             end
             _remember_basis!(basis_cache, m)
-        else
+        elseif status != CLP_STATUS_PRIMAL_INFEAS
             _recycle_history!(basis_cache)
         end
     end
